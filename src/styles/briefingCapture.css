@@ -1,0 +1,24 @@
+/**
+ * HQ briefing screenshot: toggled via `html.wbp-briefing-capture` (see `setBriefingMode` / `runBriefingCapture`).
+ *
+ * Never hides: `#map`, `.maplibregl-canvas-container`, `.maplibregl-canvas`, `#wbp-map-svg`, `#wbp-objects`.
+ * Bottom / side / drawer chrome is hidden via parents marked `data-wbp-hide-during-capture="1"` at runtime
+ * (`collectWareraUiContainersForCapture` in `briefingCaptureDom.ts`). Do not hide individual `*-nav-button` here.
+ */
+
+html.wbp-briefing-capture [data-sonner-toaster],
+html.wbp-briefing-capture .maplibregl-control-container,
+html.wbp-briefing-capture .maplibregl-marker,
+html.wbp-briefing-capture [data-wbp-hide-during-capture='1'],
+html.wbp-briefing-capture #wbp-panel,
+html.wbp-briefing-capture #wbp-launcher,
+html.wbp-briefing-capture [data-wbp-handle],
+html.wbp-briefing-capture #wbp-pick-debug,
+html.wbp-briefing-capture #wbp-topo-debug-outline,
+html.wbp-briefing-capture #wbp-pending-preview,
+html.wbp-briefing-capture #wbp-debug-map-center,
+html.wbp-briefing-capture #wbp-debug-probe,
+html.wbp-briefing-capture #goog-gt-tt,
+html.wbp-briefing-capture .VIpgJd-yAWNEb-L7lbkb {
+  display: none !important;
+}

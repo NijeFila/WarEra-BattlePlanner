@@ -1,0 +1,146 @@
+/**
+ * WarEra-adjacent dark chrome for the planning shell (scoped under #wbp-app-host).
+ */
+
+#wbp-app-host {
+  font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+}
+
+#wbp-app-host {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483646;
+  pointer-events: none;
+}
+
+#wbp-launcher {
+  pointer-events: auto;
+  position: fixed;
+  top: 10px;
+  left: 10px;
+  z-index: 2147483001;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid #333;
+  background: #12141a;
+  color: #e8eaef;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45);
+}
+
+#wbp-launcher.wbp-active {
+  outline: 2px solid #4c8dff;
+  outline-offset: 2px;
+}
+
+#wbp-panel {
+  pointer-events: auto;
+  position: fixed;
+  top: 64px;
+  right: 12px;
+  width: 300px;
+  max-height: min(640px, calc(100vh - 96px));
+  overflow: auto;
+  z-index: 2147483001;
+  background: rgba(14, 16, 22, 0.94);
+  border: 1px solid #2a2f3a;
+  border-radius: 10px;
+  color: #e8eaef;
+  font-size: 12px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(8px);
+}
+
+#wbp-panel.wbp-hidden {
+  display: none;
+}
+
+#wbp-panel h2 {
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #cfd6e6;
+}
+
+#wbp-panel section {
+  padding: 10px 12px;
+  border-bottom: 1px solid #252a35;
+}
+
+#wbp-panel label {
+  display: block;
+  margin: 6px 0 2px;
+  color: #9aa3b5;
+  font-size: 11px;
+}
+
+#wbp-panel input[type='text'],
+#wbp-panel textarea,
+#wbp-panel select {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid #333845;
+  background: #0f1118;
+  color: #e8eaef;
+  font-size: 12px;
+}
+
+#wbp-panel textarea {
+  min-height: 72px;
+  resize: vertical;
+}
+
+#wbp-panel button {
+  margin: 4px 4px 0 0;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid #333845;
+  background: #1a1f2b;
+  color: #e8eaef;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+#wbp-panel button:hover {
+  background: #222838;
+}
+
+#wbp-panel button.wbp-primary {
+  border-color: #3d5a99;
+  background: #24365f;
+}
+
+#wbp-panel .wbp-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+
+#wbp-panel .wbp-tool-on {
+  outline: 1px solid #4c8dff;
+}
+
+#wbp-panel .wbp-map-hint {
+  margin: 8px 0 0;
+  color: #9eb8ff;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+#wbp-map-svg {
+  pointer-events: none;
+}
+
+#wbp-objects {
+  pointer-events: none;
+}
+
+#wbp-hit-layer {
+  pointer-events: none;
+}

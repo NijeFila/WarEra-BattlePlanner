@@ -1,0 +1,39 @@
+{
+  "manifest_version": 3,
+  "name": "WarEra Battle Planner",
+  "version": "0.1.7",
+  "description": "Region-aware tactical planning overlay for app.warera.io",
+  "permissions": ["storage", "activeTab"],
+  "host_permissions": [
+    "https://app.warera.io/*",
+    "https://api2.warera.io/*",
+    "https://api3.warera.io/*",
+    "https://api4.warera.io/*",
+    "https://api5.warera.io/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://app.warera.io/*"],
+      "js": ["content.js"],
+      "css": ["content.css"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "action": {
+    "default_title": "WarEra Battle Planner"
+  },
+  "icons": {
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "web_accessible_resources": [
+    {
+      "resources": ["warera-map-bridge.js"],
+      "matches": ["https://app.warera.io/*"]
+    }
+  ]
+}
