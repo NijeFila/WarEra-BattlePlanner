@@ -1,9 +1,13 @@
 /**
- * Runtime DOM marks for HQ briefing capture: walk from stable WarEra anchors to shared chrome parents.
- * Hiding is gated by `html.wbp-briefing-capture` + `[data-wbp-hide-during-capture='1']` in briefingCapture.css.
+ * Finds the game's interface containers (HUD, navigation, side rails, open drawers) so briefing screenshots show
+ * only the map and the plan. WarEra's markup has no stable class names, so containers are located by walking up
+ * from known element ids and links to their shared, edge-anchored parents.
+ *
+ * Marked elements get `data-wbp-hide-during-capture="1"`, which `briefingCapture.css` hides while
+ * `html.wbp-briefing-capture` is set. Nothing containing the map or the overlay is ever marked.
  */
 
-import { WBP_BRIEFING_CAPTURE_DEBUG } from '@/config/overlayDebug';
+import { log } from '@/util/log';
 
 function lowestCommonAncestor(a: HTMLElement, b: HTMLElement): HTMLElement | null {
   const chain = new Set<HTMLElement>();
@@ -53,7 +57,7 @@ function findBottomNavigationContainer(): HTMLElement | null {
   const anchors = collectNavButtonAnchors();
   if (anchors.length === 0) return null;
 
-  let lca = lcaMany(anchors);
+  const lca = lcaMany(anchors);
   if (!lca || !isSafeChromeContainer(lca)) return null;
 
   let best: HTMLElement | null = null;
@@ -159,7 +163,7 @@ function findRightRailFromAnchors(): HTMLElement | null {
   const anchors = collectRightRailAnchors();
   if (anchors.length < 2) return null;
 
-  let lca = lcaMany(anchors);
+  const lca = lcaMany(anchors);
   if (!lca || !isSafeChromeContainer(lca)) return null;
   if (lca === document.body || lca.id === '__next') return null;
 
@@ -234,61 +238,29 @@ function findOpenRightDrawerRoots(): HTMLElement[] {
 }
 
 function dedupeOuterContainers(candidates: HTMLElement[]): HTMLElement[] {
-  return candidates.filter(
-    (el) => !candidates.some((other) => other !== el && other.contains(el)),
-  );
+  return candidates.filter((el) => !candidates.some((other) => other !== el && other.contains(el)));
 }
 
-export function collectWareraUiContainersForCapture(): HTMLElement[] {
+function collectGameUiContainers(): HTMLElement[] {
   const raw: HTMLElement[] = [];
-
   const bottom = findBottomNavigationContainer();
   if (bottom) raw.push(bottom);
-
   const topHud = findTopHudContainer();
   if (topHud) raw.push(topHud);
-
   const roundBar = findRoundBarBattleContainer();
   if (roundBar) raw.push(roundBar);
-
   const rail = findRightRailFromAnchors();
   if (rail) raw.push(rail);
-
-  raw.push(...collectChromeSiblingsNearMap());
-
-  for (const d of findOpenRightDrawerRoots()) raw.push(d);
-
+  raw.push(...collectChromeSiblingsNearMap(), ...findOpenRightDrawerRoots());
   return dedupeOuterContainers(raw);
 }
 
-export function applyBriefingCaptureRuntimeMarks(): () => void {
-  const containers = collectWareraUiContainersForCapture();
-
-  if (WBP_BRIEFING_CAPTURE_DEBUG) {
-    console.log(
-      '[WBP capture hide]',
-      containers.map((e) => {
-        const r = e.getBoundingClientRect();
-        return {
-          tag: e.tagName,
-          id: e.id,
-          className: typeof e.className === 'string' ? e.className : '',
-          rect: { x: r.x, y: r.y, width: r.width, height: r.height, top: r.top, left: r.left },
-        };
-      }),
-    );
-  }
-
-  const marked: HTMLElement[] = [];
-  for (const el of containers) {
-    if (!isSafeChromeContainer(el)) continue;
-    el.setAttribute('data-wbp-hide-during-capture', '1');
-    marked.push(el);
-  }
-
-  return (): void => {
-    for (const el of marked) {
-      el.removeAttribute('data-wbp-hide-during-capture');
-    }
+/** Marks the game's interface for hiding during capture. Returns a function that removes the marks. */
+export function markGameUiForCapture(): () => void {
+  const marked = collectGameUiContainers().filter(isSafeChromeContainer);
+  for (const el of marked) el.setAttribute('data-wbp-hide-during-capture', '1');
+  log.debug('capture: hiding game UI containers', marked);
+  return () => {
+    for (const el of marked) el.removeAttribute('data-wbp-hide-during-capture');
   };
 }

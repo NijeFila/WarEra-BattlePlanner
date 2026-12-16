@@ -1,55 +1,82 @@
 /**
- * 2D polygon helpers in projected or geographic plane (MVP uses ring coordinates as provided).
+ * Planar polygon helpers. Rings are arrays of `[x, y]` (here: `[longitude, latitude]`), open or closed.
  */
 
-export type Ring = [number, number][];
+export type Point = [number, number];
+export type Ring = Point[];
 
-/** Absolute planar area from shoelace (for comparing polygon part sizes in lng/lat space). */
+export interface BBox {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+export function ringBBox(ring: Ring): BBox {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const [x, y] of ring) {
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  return { minX, minY, maxX, maxY };
+}
+
+export function bboxContains(b: BBox, x: number, y: number): boolean {
+  return x >= b.minX && x <= b.maxX && y >= b.minY && y <= b.maxY;
+}
+
+/** Absolute area from the shoelace formula. */
 export function ringAbsArea(ring: Ring): number {
   if (ring.length < 3) return 0;
   let twice = 0;
   for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const p1 = ring[j]!;
-    const p2 = ring[i]!;
-    twice += p1[0] * p2[1] - p2[0] * p1[1];
+    const [x1, y1] = ring[j]!;
+    const [x2, y2] = ring[i]!;
+    twice += x1 * y2 - x2 * y1;
   }
   return Math.abs(twice / 2);
 }
 
-export function ringCentroid(ring: Ring): [number, number] {
+/** Area-weighted centroid; falls back to the vertex average for degenerate (zero-area) rings. */
+export function ringCentroid(ring: Ring): Point {
   if (ring.length === 0) return [0, 0];
   let twice = 0;
   let cx = 0;
   let cy = 0;
   for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const p1 = ring[j]!;
-    const p2 = ring[i]!;
-    const f = p1[0] * p2[1] - p2[0] * p1[1];
+    const [x1, y1] = ring[j]!;
+    const [x2, y2] = ring[i]!;
+    const f = x1 * y2 - x2 * y1;
     twice += f;
-    cx += (p1[0] + p2[0]) * f;
-    cy += (p1[1] + p2[1]) * f;
+    cx += (x1 + x2) * f;
+    cy += (y1 + y2) * f;
   }
   if (twice === 0) {
-    const sx = ring.reduce((s, p) => s + p[0], 0);
-    const sy = ring.reduce((s, p) => s + p[1], 0);
+    let sx = 0;
+    let sy = 0;
+    for (const [x, y] of ring) {
+      sx += x;
+      sy += y;
+    }
     return [sx / ring.length, sy / ring.length];
   }
-  const area = twice / 2;
-  return [cx / (6 * area), cy / (6 * area)];
+  return [cx / (3 * twice), cy / (3 * twice)];
 }
 
-/** Ray-cast point-in-polygon; ring closed or open. */
+/** Even-odd ray casting point-in-polygon test. */
 export function pointInRing(x: number, y: number, ring: Ring): boolean {
   let inside = false;
   for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const xi = ring[i]![0];
-    const yi = ring[i]![1];
-    const xj = ring[j]![0];
-    const yj = ring[j]![1];
-    const denom = yj - yi;
-    if (denom === 0) continue;
-    const intersect = yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / denom + xi;
-    if (intersect) inside = !inside;
+    const [xi, yi] = ring[i]!;
+    const [xj, yj] = ring[j]!;
+    if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) {
+      inside = !inside;
+    }
   }
   return inside;
 }

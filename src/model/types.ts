@@ -1,113 +1,81 @@
 /**
- * Core domain models: plans, layers, anchored objects, and view state.
- * All coordinates in the model use WGS84 [longitude, latitude] unless noted.
+ * Domain model. Plan objects reference regions by their WarEra `regionId`; geographic positions are resolved at
+ * render time from the map topology, so plans stay valid as the map camera moves.
+ * Free coordinates use WGS84 `[longitude, latitude]`.
  */
 
 export type IsoTimestamp = string;
 
 export type PlanObjectType =
-  | 'attack_arrow'
-  | 'support_arrow'
-  | 'defense_line'
-  | 'revolt_marker'
-  | 'generic_marker'
-  | 'note';
-
-/** How an object resolves its geometry at render time (swappable strategies). */
-export type AnchorKind = 'region_centroid' | 'lng_lat';
+  'attack_arrow' | 'support_arrow' | 'defense_line' | 'revolt_marker' | 'generic_marker' | 'note';
 
 export interface RegionAnchor {
-  kind: Extract<AnchorKind, 'region_centroid'>;
+  kind: 'region_centroid';
   regionId: string;
 }
 
 export interface LngLatAnchor {
-  kind: Extract<AnchorKind, 'lng_lat'>;
+  kind: 'lng_lat';
   lng: number;
   lat: number;
 }
 
 export type PointAnchor = RegionAnchor | LngLatAnchor;
 
-export interface BaseStyle {
+export interface ObjectStyle {
+  /** Line / outline color (CSS color). */
   stroke?: string;
+  /** Fill / text color (CSS color). */
   fill?: string;
   strokeWidth?: number;
   opacity?: number;
-  dashArray?: string;
-}
-
-export interface ArrowStyle extends BaseStyle {
-  arrowhead?: 'triangle' | 'none';
-}
-
-export interface NoteStyle extends BaseStyle {
   fontSize?: number;
-  fontFamily?: string;
 }
 
-export interface BasePlanObject {
+interface BasePlanObject {
   id: string;
   type: PlanObjectType;
   layerId: string;
   visible: boolean;
   locked: boolean;
   label?: string;
-  style?: BaseStyle | ArrowStyle | NoteStyle;
+  style?: ObjectStyle;
   createdAt: IsoTimestamp;
   updatedAt: IsoTimestamp;
 }
 
-/** Arrow between two regions (MVP: endpoints at centroids). */
-export interface AttackArrowObject extends BasePlanObject {
-  type: 'attack_arrow';
+/** Region-to-region connector (arrow or line). */
+export interface ConnectorObject extends BasePlanObject {
+  type: 'attack_arrow' | 'support_arrow' | 'defense_line';
   fromRegionId: string;
   toRegionId: string;
-  style?: ArrowStyle;
 }
 
-export interface SupportArrowObject extends BasePlanObject {
-  type: 'support_arrow';
-  fromRegionId: string;
-  toRegionId: string;
-  style?: ArrowStyle;
-}
-
-/** MVP: region-to-region thick/dashed segment between centroids. */
-export interface DefenseLineObject extends BasePlanObject {
-  type: 'defense_line';
-  fromRegionId: string;
-  toRegionId: string;
-  style?: BaseStyle;
-}
-
-export interface RevoltMarkerObject extends BasePlanObject {
-  type: 'revolt_marker';
+/** Marker pinned to a region. */
+export interface MarkerObject extends BasePlanObject {
+  type: 'revolt_marker' | 'generic_marker';
   regionId: string;
-  style?: BaseStyle;
 }
 
-export interface GenericMarkerObject extends BasePlanObject {
-  type: 'generic_marker';
-  regionId: string;
-  style?: BaseStyle;
-}
-
-/** Note anchored to region centroid or free lng/lat. */
+/** Free text pinned to a region or to a free coordinate. */
 export interface NoteObject extends BasePlanObject {
   type: 'note';
   text: string;
   anchor: PointAnchor;
-  style?: NoteStyle;
 }
 
-export type PlanObject =
-  | AttackArrowObject
-  | SupportArrowObject
-  | DefenseLineObject
-  | RevoltMarkerObject
-  | GenericMarkerObject
-  | NoteObject;
+export type PlanObject = ConnectorObject | MarkerObject | NoteObject;
+
+export const CONNECTOR_TYPES = ['attack_arrow', 'support_arrow', 'defense_line'] as const;
+export const MARKER_TYPES = ['revolt_marker', 'generic_marker'] as const;
+
+export function isConnector(o: PlanObject): o is ConnectorObject {
+  return (CONNECTOR_TYPES as readonly string[]).includes(o.type);
+}
+
+export function isMarker(o: PlanObject): o is MarkerObject {
+  return (MARKER_TYPES as readonly string[]).includes(o.type);
+}
 
 export interface Layer {
   id: string;
@@ -122,8 +90,6 @@ export interface PlanMeta {
   name: string;
   createdAt: IsoTimestamp;
   updatedAt: IsoTimestamp;
-  /** Optional region context this plan was authored against. */
-  regionContextId?: string;
 }
 
 export interface Plan {
@@ -132,66 +98,43 @@ export interface Plan {
   objects: PlanObject[];
 }
 
-/** Serializable envelope for import/export and share codes. */
+/** File / share-code envelope. */
 export interface PlanExportEnvelope {
   schemaVersion: number;
   plan: Plan;
 }
 
-/**
- * Parsed mapViewState cookie (confirmed fields). Used by projection fallback.
- */
-export interface MapViewStateCookie {
-  longitude: number;
-  latitude: number;
-  zoom: number;
-  pitch: number;
-  bearing: number;
-  padding?: unknown;
-}
-
-export interface ViewState extends MapViewStateCookie {
-  /** Viewport size in CSS pixels (overlay host). */
-  width: number;
-  height: number;
-}
-
-export type ToolId =
-  | 'select'
-  | 'attack_arrow'
-  | 'support_arrow'
-  | 'defense_line'
-  | 'revolt_marker'
-  | 'generic_marker'
-  | 'note';
+/** Drawing tools. `select` picks and edits existing objects; the others place new ones. */
+export type ToolId = 'select' | PlanObjectType;
 
 export interface UiPrefs {
+  /** Overlay and editing are active. */
   planningMode: boolean;
+  /** Panel reduced to its header. */
   panelCollapsed: boolean;
-  panelOpen: boolean;
-  /** When true, hide non-essential chrome (not briefing mode). */
+  /** Panel and launcher hidden; the plan stays on the map. */
   minimalUi: boolean;
   lastTool: ToolId;
 }
 
 export type HotkeyAction =
   | 'toggle_planning'
+  | 'toggle_ui_visibility'
   | 'tool_select'
   | 'tool_attack_arrow'
   | 'tool_support_arrow'
   | 'tool_defense_line'
   | 'tool_revolt_marker'
-  | 'tool_note'
   | 'tool_generic_marker'
-  | 'cancel_pending_or_select'
+  | 'tool_note'
+  | 'cancel'
   | 'delete_selected'
   | 'duplicate_selected'
   | 'undo'
   | 'redo'
-  | 'toggle_ui_visibility'
   | 'export_screenshot';
 
-/** Key combo: e.g. { key: 'z', ctrl: true } */
+/** A key plus modifiers. `ctrl` also matches the Command key on macOS. */
 export interface KeyCombo {
   key: string;
   ctrl?: boolean;
@@ -199,4 +142,5 @@ export interface KeyCombo {
   alt?: boolean;
 }
 
-export type HotkeyMap = Partial<Record<HotkeyAction, KeyCombo>>;
+export type HotkeyMap = Record<HotkeyAction, KeyCombo[]>;
+export type HotkeyOverrides = Partial<Record<HotkeyAction, KeyCombo | KeyCombo[]>>;

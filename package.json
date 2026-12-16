@@ -1,20 +1,49 @@
 {
   "name": "warera-battle-planner",
-  "version": "0.1.7",
+  "version": "0.2.0",
+  "description": "Chrome extension that adds a region-aware tactical planning overlay to the WarEra map.",
   "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/NijeFila/WarEra-BattlePlanner.git"
+  },
+  "bugs": {
+    "url": "https://github.com/NijeFila/WarEra-BattlePlanner/issues"
+  },
+  "homepage": "https://github.com/NijeFila/WarEra-BattlePlanner#readme",
   "type": "module",
+  "engines": {
+    "node": ">=22.12"
+  },
   "scripts": {
-    "build": "node scripts/write-icons.mjs && vite build --config vite.bg.config.ts && vite build --config vite.content.config.ts && vite build --config vite.inject.config.ts && node scripts/copy-public.mjs",
-    "watch": "vite build --config vite.bg.config.ts && vite build --config vite.content.config.ts --watch",
-    "typecheck": "tsc --noEmit"
+    "build": "node scripts/build.mjs",
+    "dev": "node scripts/build.mjs --watch",
+    "package": "node scripts/build.mjs && node scripts/package.mjs",
+    "icons": "node scripts/generate-icons.mjs",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check": "npm run typecheck && npm run lint && npm run format:check && npm test"
   },
   "dependencies": {
-    "@math.gl/web-mercator": "^4.1.0"
+    "@math.gl/web-mercator": "^4.1.1"
   },
   "devDependencies": {
-    "@types/node": "^22.10.1",
-    "@types/chrome": "^0.0.268",
-    "typescript": "^5.6.3",
-    "vite": "^5.4.11"
+    "@eslint/js": "^10.0.1",
+    "@types/chrome": "^0.3.10",
+    "@types/node": "^22.20.8",
+    "eslint": "^10.17.0",
+    "eslint-config-prettier": "^10.2.0",
+    "globals": "^17.15.0",
+    "jsdom": "^29.1.1",
+    "prettier": "^3.10.3",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.76.0",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
   }
 }

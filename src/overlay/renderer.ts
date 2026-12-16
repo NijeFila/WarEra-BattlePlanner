@@ -1,621 +1,355 @@
 /**
- * Renders structured plan objects into SVG (editable DOM), separate from interaction wiring.
+ * Draws the active plan into the overlay SVG. Each render rebuilds the object layer from scratch; plans are
+ * small, and rebuilding keeps the DOM a pure function of the plan and camera.
+ *
+ * Coordinates are viewport CSS pixels: the SVG covers the viewport without a viewBox, so user units equal
+ * `clientX` / `clientY`.
  */
 
-import type { Plan, PlanObject, Layer, ToolId, ViewState } from '@/model/types';
-import type { MapProjectionAdapter } from '@/map/projection';
-import { WarEraMapProjection } from '@/map/projection';
-import type { DecodedRegionPolygon, RegionSpatialIndex } from '@/geometry/topology';
-import { getCentroid } from '@/geometry/topology';
-import { WBP_DEBUG_TOPOLOGY_OUTLINE_REGION_ID } from '@/config/overlayDebug';
-import { WBP_OVERLAY_DEV_DEBUG } from '@/config/overlayDebug';
-import { linePath, quadraticArrowPath } from '@/overlay/svgPaths';
-import { getPickDebugMarkers } from '@/overlay/pickDebug';
+import type { ConnectorObject, Layer, Plan, PlanObject } from '@/model/types';
+import { isConnector, isMarker } from '@/model/types';
+import { OBJECT_KINDS, primaryColor } from '@/model/objectKinds';
+import type { RegionIndex } from '@/geometry/topology';
+import { regionAnchor } from '@/geometry/topology';
+import type { MapProjection, ScreenPoint } from '@/map/projection';
+import { wrapNear } from '@/map/projection';
+import type { Pt } from './svgPaths';
+import { curveMidpoint, curvePath, linePath, starPath } from './svgPaths';
 
-export interface RenderModel {
-  plan: Plan;
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+/** Arrow curvature: attacks bow one way, support the other, so opposing arrows do not overlap. */
+const BEND: Record<ConnectorObject['type'], number> = {
+  attack_arrow: 0.12,
+  support_arrow: -0.12,
+  defense_line: 0,
+};
+
+export interface RenderState {
+  plan: Plan | null;
+  index: RegionIndex | null;
   selectedId: string | null;
-  briefingMode: boolean;
-  planningMode: boolean;
-  /** False when the panel is collapsed/minimal/hidden: do not draw plans, previews, or plan hit targets. */
-  showPlansOnMap: boolean;
-  tool: ToolId;
-  /** Pending first region for Attack/Support/Defense. */
-  pendingTwoRegionFromId: string | null;
-  /** Latest pointer (viewport CSS px) for pending preview line. */
-  pointerClient: { x: number; y: number } | null;
+  /** Objects react to the pointer (select tool active). */
+  interactive: boolean;
+  /** Editing affordances (handles, previews, hover label). Off for briefing screenshots. */
+  editing: boolean;
+  /** First region of a two-region tool and the current pointer, while placing. */
+  preview: { fromRegionId: string; type: ConnectorObject['type']; pointer: ScreenPoint | null } | null;
+  /** Region under the pointer while a placement tool is active. */
+  hover: { name: string; pointer: ScreenPoint } | null;
+  /** Title card for briefing screenshots. */
+  caption: BriefingCaption | null;
 }
 
-const DEFAULT_ATTACK_STROKE = '#ff4444';
-const DEFAULT_SUPPORT_STROKE = '#44aaff';
-const DEFAULT_DEFENSE_STROKE = '#ffcc33';
-const DEFAULT_REVOLT_FILL = '#aa44ff';
-const DEFAULT_MARKER_STROKE = '#cccccc';
-
-/** Corner probe (layout only). */
-const WBP_DEBUG_LAYOUT = false;
-
-/** Only used when {@link WBP_OVERLAY_DEV_DEBUG} enables anchor-distance skip. */
-const WBP_SKIP_ANCHOR_MAX_VIEW_DEG = 38;
-
-/** Throttle `[WBP preview]` logs while pending. */
-const WBP_PREVIEW_LOG_MS = 200;
-let lastWbpPreviewLogAt = 0;
-
-/**
- * Debug: clamp preview mouse endpoint to viewport. If wild lines disappear, raw mouse coords were wrong.
- * Set `false` once verified.
- */
-const WBP_CLAMP_PREVIEW_MOUSE = true;
-
-/** Viewport CSS pixel clamp (same convention as `clientX` / `clientY`). */
-function clampToViewportCss(x: number, y: number): { x: number; y: number } {
-  const w = typeof window !== 'undefined' ? window.innerWidth : 0;
-  const h = typeof window !== 'undefined' ? window.innerHeight : 0;
-  return { x: Math.max(0, Math.min(w, x)), y: Math.max(0, Math.min(h, y)) };
+export interface BriefingCaption {
+  title: string;
+  subtitle: string;
+  legend: { color: string; label: string }[];
 }
 
-function layerById(plan: Plan, id: string): Layer | undefined {
-  return plan.layers.find((l) => l.id === id);
+function el<K extends keyof SVGElementTagNameMap>(
+  tag: K,
+  attrs: Record<string, string | number>,
+  parent?: Element,
+): SVGElementTagNameMap[K] {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+  parent?.appendChild(node);
+  return node;
 }
 
-function isRenderable(plan: Plan, obj: PlanObject): boolean {
-  const L = layerById(plan, obj.layerId);
-  if (!L?.visible || !obj.visible) return false;
-  return true;
-}
-
-function resolveEndpoints(
-  obj: PlanObject,
-  index: RegionSpatialIndex | null,
-  proj: MapProjectionAdapter,
-): { x1: number; y1: number; x2: number; y2: number } | null {
-  if (obj.type === 'attack_arrow' || obj.type === 'support_arrow' || obj.type === 'defense_line') {
-    if (!index) return null;
-    const a = getCentroid(index, obj.fromRegionId);
-    const b = getCentroid(index, obj.toRegionId);
-    if (!a || !b) return null;
-    const p1 = proj.lngLatToScreen(a[0], a[1]);
-    const p2 = proj.lngLatToScreen(b[0], b[1]);
-    return { x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y };
-  }
-  return null;
-}
-
-function projectionModeLabel(proj: MapProjectionAdapter): string {
-  return proj instanceof WarEraMapProjection ? proj.getProjectionMode() : 'cookie-fallback';
-}
-
-function roughDegFromViewCenter(centroid: readonly [number, number], vs: ViewState): number {
-  return Math.hypot(centroid[0] - vs.longitude, centroid[1] - vs.latitude);
-}
-
-function shouldSkipAnchoredFarFromView(
-  centroid: readonly [number, number] | null,
-  vs: ViewState,
-  objectId: string,
-  kind: string,
-): boolean {
-  if (!WBP_OVERLAY_DEV_DEBUG) return false;
-  if (!centroid) return false;
-  const d = roughDegFromViewCenter(centroid, vs);
-  if (d <= WBP_SKIP_ANCHOR_MAX_VIEW_DEG) return false;
-  console.warn('[WBP skip render anchor far from map view]', {
-    objectId,
-    kind,
-    centroid,
-    viewCenter: { lng: vs.longitude, lat: vs.latitude },
-    roughDeg: d,
-    maxDeg: WBP_SKIP_ANCHOR_MAX_VIEW_DEG,
-  });
-  return true;
-}
-
-function regionOuterRingsForDebug(r: DecodedRegionPolygon): [number, number][][] {
-  return [r.outer, ...r.subPolygons.map((s) => s.outer)];
-}
-
-function warnIfOffscreen(
-  id: string,
-  type: string,
-  x: number,
-  y: number,
-  centroid: readonly [number, number] | null,
+/** Text with a dark outline so it stays readable on any map color. Supports multiple lines. */
+function haloText(
+  parent: Element,
+  text: string,
+  at: Pt,
+  opts: { size: number; color: string; anchor?: string },
 ): void {
-  if (!WBP_OVERLAY_DEV_DEBUG) return;
-  const m = 200;
-  const w = typeof window !== 'undefined' ? window.innerWidth : 0;
-  const h = typeof window !== 'undefined' ? window.innerHeight : 0;
-  if (x < -m || y < -m || x > w + m || y > h + m) {
-    console.warn('[WBP offscreen]', { id, type, centroid, screen: { x, y }, viewport: { w, h } });
-  }
+  const lines = text.split('\n').slice(0, 12);
+  const node = el(
+    'text',
+    {
+      x: at.x,
+      y: at.y,
+      'font-size': opts.size,
+      'font-family': 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
+      'font-weight': 600,
+      fill: opts.color,
+      stroke: 'rgba(10, 12, 18, 0.9)',
+      'stroke-width': Math.max(2.5, opts.size / 4),
+      'stroke-linejoin': 'round',
+      'paint-order': 'stroke',
+      'text-anchor': opts.anchor ?? 'start',
+      class: 'wbp-text',
+    },
+    parent,
+  );
+  lines.forEach((line, i) => {
+    const span = el('tspan', { x: at.x, dy: i === 0 ? 0 : '1.2em' }, node);
+    span.textContent = line || ' ';
+  });
 }
 
-function resolvePoint(
-  obj: PlanObject,
-  index: RegionSpatialIndex | null,
-  proj: MapProjectionAdapter,
-): { x: number; y: number } | null {
-  if (obj.type === 'revolt_marker' || obj.type === 'generic_marker') {
-    if (!index) return null;
-    const c = getCentroid(index, obj.regionId);
-    if (!c) return null;
-    return proj.lngLatToScreen(c[0], c[1]);
-  }
-  if (obj.type === 'note') {
-    if (obj.anchor.kind === 'region_centroid') {
-      if (!index) return null;
-      const c = getCentroid(index, obj.anchor.regionId);
-      if (!c) return null;
-      return proj.lngLatToScreen(c[0], c[1]);
-    }
-    return proj.lngLatToScreen(obj.anchor.lng, obj.anchor.lat);
-  }
-  return null;
-}
+export class OverlayRenderer {
+  private readonly defs: SVGDefsElement;
+  private readonly root: SVGGElement;
+  private readonly markers = new Set<string>();
 
-function ensureDefs(svg: SVGSVGElement): SVGDefsElement {
-  let d = svg.querySelector('defs');
-  if (!d) {
-    d = document.createElementNS('http://www.w3.org/2000/svg', 'defs');
-    svg.insertBefore(d, svg.firstChild);
-  }
-  return d as SVGDefsElement;
-}
-
-function ensureArrowheadMarker(defs: SVGDefsElement, id: string, color: string): void {
-  if (defs.querySelector(`#${id}`)) return;
-  const marker = document.createElementNS('http://www.w3.org/2000/svg', 'marker');
-  marker.setAttribute('id', id);
-  marker.setAttribute('markerWidth', '10');
-  marker.setAttribute('markerHeight', '10');
-  marker.setAttribute('refX', '8');
-  marker.setAttribute('refY', '5');
-  marker.setAttribute('orient', 'auto');
-  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-  path.setAttribute('d', 'M0,0 L10,5 L0,10 z');
-  path.setAttribute('fill', color);
-  marker.appendChild(path);
-  defs.appendChild(marker);
-}
-
-export class PlanOverlayRenderer {
   constructor(
-    private svg: SVGSVGElement,
-    private proj: MapProjectionAdapter,
-    private getIndex: () => RegionSpatialIndex | null,
-  ) {}
+    svg: SVGSVGElement,
+    private readonly projection: MapProjection,
+  ) {
+    this.defs = el('defs', {}, svg);
+    this.root = el('g', { class: 'wbp-objects' }, svg);
+  }
 
-  /**
-   * All geometry uses **viewport CSS pixels** for x/y. Bootstrap sets `viewBox="0 0 innerWidth innerHeight"`
-   * + `preserveAspectRatio="none"` so SVG user space matches `lngLatToScreen` and `clientX`/`clientY`.
-   */
-  render(model: RenderModel): void {
-    const index = this.getIndex();
-    const vs = this.proj.getViewState();
-    const { plan, selectedId, briefingMode, planningMode, tool, showPlansOnMap } = model;
-    const objectPointerEvents =
-      showPlansOnMap && planningMode && !briefingMode && tool === 'select' ? 'auto' : 'none';
+  clear(): void {
+    this.root.replaceChildren();
+  }
 
-    const defs = ensureDefs(this.svg);
-    ensureArrowheadMarker(defs, 'wbp-arrowhead-red', DEFAULT_ATTACK_STROKE);
-    ensureArrowheadMarker(defs, 'wbp-arrowhead-blue', DEFAULT_SUPPORT_STROKE);
+  render(state: RenderState): void {
+    this.clear();
+    const { plan, index } = state;
+    if (!plan || !index || !this.projection.ready) return;
 
-    let root = this.svg.querySelector('#wbp-objects') as SVGGElement | null;
-    if (!root) {
-      root = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-      root.id = 'wbp-objects';
-      this.svg.appendChild(root);
+    const layers = new Map(plan.layers.map((l) => [l.id, l]));
+    // Layers listed first in the panel are drawn last, i.e. on top.
+    const ordered = plan.objects
+      .filter((o) => o.visible && layers.get(o.layerId)?.visible !== false)
+      .sort((a, b) => (layers.get(b.layerId)?.order ?? 0) - (layers.get(a.layerId)?.order ?? 0));
+
+    for (const obj of ordered) {
+      const layer = layers.get(obj.layerId);
+      this.renderObject(obj, layer, state);
     }
-    while (root.firstChild) root.removeChild(root.firstChild);
+    if (state.editing) {
+      this.renderPreview(state);
+      this.renderHover(state);
+    }
+    if (state.caption) this.renderCaption(state.caption);
+  }
 
-    const showHandles = showPlansOnMap && !briefingMode && selectedId !== null;
+  private anchorOf(index: RegionIndex, regionId: string): Pt | null {
+    const a = regionAnchor(index, regionId);
+    return a ? this.projection.project(a[0], a[1]) : null;
+  }
 
-    if (showPlansOnMap) {
-    for (const obj of plan.objects) {
-      if (!isRenderable(plan, obj)) continue;
-      const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-      g.setAttribute('data-wbp-id', obj.id);
-      g.setAttribute('data-wbp-type', obj.type);
-      g.style.pointerEvents = objectPointerEvents;
-      g.style.cursor =
-        objectPointerEvents === 'auto' && !obj.locked ? 'pointer' : 'default';
+  /** Both ends of a connector, with the target on the same world copy as the source (the short way round). */
+  private connectorEnds(index: RegionIndex, obj: ConnectorObject): [Pt, Pt] | null {
+    const from = regionAnchor(index, obj.fromRegionId);
+    const to = regionAnchor(index, obj.toRegionId);
+    if (!from || !to) return null;
+    const fromLng = wrapNear(from[0], this.projection.getCamera()?.longitude ?? 0);
+    const a = this.projection.project(fromLng, from[1], fromLng);
+    const b = this.projection.project(to[0], to[1], fromLng);
+    return a && b ? [a, b] : null;
+  }
 
-      if (obj.type === 'attack_arrow' || obj.type === 'support_arrow') {
-        const ca = index ? getCentroid(index, obj.fromRegionId) : null;
-        const cb = index ? getCentroid(index, obj.toRegionId) : null;
-        if (
-          shouldSkipAnchoredFarFromView(ca, vs, obj.id, `${obj.type}:from`) ||
-          shouldSkipAnchoredFarFromView(cb, vs, obj.id, `${obj.type}:to`)
-        ) {
-          continue;
-        }
-        const ends = resolveEndpoints(obj, index, this.proj);
-        if (!ends) continue;
-        if (WBP_OVERLAY_DEV_DEBUG && index) {
-          console.log('[WBP projected]', {
-            id: obj.id,
-            type: obj.type,
-            centroidA: ca,
-            centroidB: cb,
-            screen: ends,
-            viewState: vs,
-            projectionMode: projectionModeLabel(this.proj),
-          });
-        }
-        const bend = obj.type === 'support_arrow' ? -0.12 : 0.12;
-        const d = quadraticArrowPath(ends.x1, ends.y1, ends.x2, ends.y2, bend);
-        const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-        path.setAttribute('d', d);
-        const stroke =
-          (obj.style && 'stroke' in obj.style && obj.style.stroke) ||
-          (obj.type === 'support_arrow' ? DEFAULT_SUPPORT_STROKE : DEFAULT_ATTACK_STROKE);
-        const sw =
-          (obj.style && 'strokeWidth' in obj.style && obj.style.strokeWidth) || 3;
-        path.setAttribute('fill', 'none');
-        path.setAttribute('stroke', stroke);
-        path.setAttribute('stroke-width', String(sw));
-        path.setAttribute(
-          'marker-end',
-          `url(#${obj.type === 'support_arrow' ? 'wbp-arrowhead-blue' : 'wbp-arrowhead-red'})`,
+  private notePoint(index: RegionIndex, obj: PlanObject): Pt | null {
+    if (obj.type !== 'note') return null;
+    return obj.anchor.kind === 'region_centroid'
+      ? this.anchorOf(index, obj.anchor.regionId)
+      : this.projection.project(obj.anchor.lng, obj.anchor.lat);
+  }
+
+  private renderObject(obj: PlanObject, layer: Layer | undefined, state: RenderState): void {
+    const index = state.index!;
+    const selected = state.selectedId === obj.id;
+    const editable = state.editing && selected && !obj.locked && !layer?.locked;
+    const g = el('g', { 'data-wbp-id': obj.id, class: 'wbp-object' });
+    g.classList.toggle('wbp-interactive', state.interactive);
+    g.classList.toggle('wbp-selected', selected && state.editing);
+    const color = primaryColor(obj);
+
+    if (isConnector(obj)) {
+      const ends = this.connectorEnds(index, obj);
+      if (!ends) return;
+      const [a, b] = ends;
+      const bend = BEND[obj.type];
+      const d = bend ? curvePath(a, b, bend) : linePath(a, b);
+      const width = obj.style?.strokeWidth ?? OBJECT_KINDS[obj.type].defaultStyle.strokeWidth ?? 3;
+
+      el('path', { d, class: 'wbp-hit', 'stroke-width': Math.max(14, width + 10) }, g);
+      if (selected && state.editing) el('path', { d, class: 'wbp-halo', 'stroke-width': width + 8 }, g);
+      const path = el(
+        'path',
+        { d, fill: 'none', stroke: color, 'stroke-width': width, 'stroke-linecap': 'round' },
+        g,
+      );
+      if (obj.type === 'defense_line') {
+        path.setAttribute('stroke-dasharray', `${width * 2} ${width * 1.2}`);
+        path.setAttribute('opacity', String(obj.style?.opacity ?? 0.9));
+      } else {
+        path.setAttribute('marker-end', `url(#${this.arrowhead(color)})`);
+        if (obj.style?.opacity !== undefined) path.setAttribute('opacity', String(obj.style.opacity));
+      }
+
+      if (obj.label) {
+        const mid = bend ? curveMidpoint(a, b, bend) : { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+        haloText(g, obj.label, { x: mid.x, y: mid.y - 8 }, { size: 13, color: '#ffffff', anchor: 'middle' });
+      }
+      if (editable) {
+        this.handle(g, a, 'from');
+        this.handle(g, b, 'to');
+      }
+    } else if (isMarker(obj)) {
+      const p = this.anchorOf(index, obj.regionId);
+      if (!p) return;
+      el('circle', { cx: p.x, cy: p.y, r: 16, class: 'wbp-hit' }, g);
+      if (selected && state.editing) el('circle', { cx: p.x, cy: p.y, r: 17, class: 'wbp-halo-fill' }, g);
+      if (obj.type === 'revolt_marker') {
+        el('path', { d: starPath(p, 14, 6), fill: color, stroke: '#0a0c12', 'stroke-width': 1.5 }, g);
+      } else {
+        el(
+          'circle',
+          {
+            cx: p.x,
+            cy: p.y,
+            r: 9,
+            fill: obj.style?.fill ?? 'rgba(255, 255, 255, 0.15)',
+            stroke: color,
+            'stroke-width': obj.style?.strokeWidth ?? 2.5,
+          },
+          g,
         );
-        if (selectedId === obj.id && showHandles) {
-          path.setAttribute('stroke', '#ffffff');
-          path.setAttribute('stroke-width', String(Number(sw) + 2));
-        }
-        g.appendChild(path);
-      } else if (obj.type === 'defense_line') {
-        const ca = index ? getCentroid(index, obj.fromRegionId) : null;
-        const cb = index ? getCentroid(index, obj.toRegionId) : null;
-        if (
-          shouldSkipAnchoredFarFromView(ca, vs, obj.id, 'defense_line:from') ||
-          shouldSkipAnchoredFarFromView(cb, vs, obj.id, 'defense_line:to')
-        ) {
-          continue;
-        }
-        const ends = resolveEndpoints(obj, index, this.proj);
-        if (!ends) continue;
-        if (WBP_OVERLAY_DEV_DEBUG && index) {
-          console.log('[WBP projected]', {
-            id: obj.id,
-            type: obj.type,
-            centroidA: ca,
-            centroidB: cb,
-            screen: ends,
-            viewState: vs,
-            projectionMode: projectionModeLabel(this.proj),
-          });
-        }
-        const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-        path.setAttribute('d', linePath(ends.x1, ends.y1, ends.x2, ends.y2));
-        const stroke =
-          (obj.style && 'stroke' in obj.style && obj.style.stroke) || DEFAULT_DEFENSE_STROKE;
-        const sw =
-          (obj.style && 'strokeWidth' in obj.style && obj.style.strokeWidth) || 6;
-        path.setAttribute('fill', 'none');
-        path.setAttribute('stroke', stroke);
-        path.setAttribute('stroke-width', String(sw));
-        path.setAttribute('stroke-dasharray', '10 6');
-        path.setAttribute('opacity', String(obj.style?.opacity ?? 0.85));
-        if (selectedId === obj.id && showHandles) {
-          path.setAttribute('stroke', '#ffffff');
-        }
-        g.appendChild(path);
-      } else if (obj.type === 'revolt_marker') {
-        const rawCentroid =
-          index && obj.regionId ? getCentroid(index, obj.regionId) : null;
-        if (shouldSkipAnchoredFarFromView(rawCentroid, vs, obj.id, 'revolt_marker')) continue;
-        const p = resolvePoint(obj, index, this.proj);
-        if (!p) continue;
-        if (WBP_OVERLAY_DEV_DEBUG) {
-          console.log('[WBP projected]', {
-            id: obj.id,
-            type: obj.type,
-            centroid: rawCentroid,
-            screen: p,
-            viewState: vs,
-            projectionMode: projectionModeLabel(this.proj),
-          });
-        }
-        warnIfOffscreen(obj.id, obj.type, p.x, p.y, rawCentroid);
-        const outer = 14;
-        const inner = 6;
-        const star = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-        let d = '';
-        for (let i = 0; i < 10; i++) {
-          const rad = i % 2 === 0 ? outer : inner;
-          const a = -Math.PI / 2 + (i * Math.PI) / 5;
-          const ox = p.x + Math.cos(a) * rad;
-          const oy = p.y + Math.sin(a) * rad;
-          d += (i === 0 ? 'M' : 'L') + `${ox},${oy}`;
-        }
-        star.setAttribute('d', `${d}Z`);
-        star.setAttribute('fill', (obj.style && obj.style.fill) || DEFAULT_REVOLT_FILL);
-        star.setAttribute('stroke', '#000');
-        star.setAttribute('stroke-width', '1');
-        g.appendChild(star);
-      } else if (obj.type === 'generic_marker') {
-        const rawCentroid =
-          index && obj.regionId ? getCentroid(index, obj.regionId) : null;
-        if (shouldSkipAnchoredFarFromView(rawCentroid, vs, obj.id, 'generic_marker')) continue;
-        const p = resolvePoint(obj, index, this.proj);
-        if (!p) continue;
-        if (WBP_OVERLAY_DEV_DEBUG) {
-          console.log('[WBP projected]', {
-            id: obj.id,
-            type: obj.type,
-            centroid: rawCentroid,
-            screen: p,
-            viewState: vs,
-            projectionMode: projectionModeLabel(this.proj),
-          });
-        }
-        warnIfOffscreen(obj.id, obj.type, p.x, p.y, rawCentroid);
-        const c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-        c.setAttribute('cx', String(p.x));
-        c.setAttribute('cy', String(p.y));
-        c.setAttribute('r', WBP_OVERLAY_DEV_DEBUG ? '14' : '8');
-        c.setAttribute(
-          'fill',
-          WBP_OVERLAY_DEV_DEBUG
-            ? 'rgba(0,255,0,0.35)'
-            : (obj.style && obj.style.fill) || 'none',
-        );
-        c.setAttribute(
-          'stroke',
-          WBP_OVERLAY_DEV_DEBUG ? '#00ff00' : (obj.style && obj.style.stroke) || DEFAULT_MARKER_STROKE,
-        );
-        c.setAttribute('stroke-width', WBP_OVERLAY_DEV_DEBUG ? '3' : '2');
-        g.appendChild(c);
-      } else if (obj.type === 'note') {
-        let rawCentroid: [number, number] | null = null;
-        if (obj.anchor.kind === 'region_centroid' && index) {
-          rawCentroid = getCentroid(index, obj.anchor.regionId);
-          if (shouldSkipAnchoredFarFromView(rawCentroid, vs, obj.id, 'note:region')) continue;
-        } else if (obj.anchor.kind === 'lng_lat') {
-          rawCentroid = [obj.anchor.lng, obj.anchor.lat];
-        }
-        const p = resolvePoint(obj, index, this.proj);
-        if (!p) continue;
-        if (WBP_OVERLAY_DEV_DEBUG) {
-          console.log('[WBP projected]', {
-            id: obj.id,
-            type: obj.type,
-            centroid: rawCentroid,
-            screen: p,
-            viewState: vs,
-            projectionMode: projectionModeLabel(this.proj),
-          });
-        }
-        warnIfOffscreen(obj.id, obj.type, p.x, p.y, rawCentroid);
-        const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-        text.setAttribute('x', String(p.x + 8));
-        text.setAttribute('y', String(p.y - 8));
-        if (WBP_OVERLAY_DEV_DEBUG) {
-          text.setAttribute('fill', '#00ff00');
-          text.setAttribute('font-size', '24');
-          text.setAttribute('stroke', '#000');
-          text.setAttribute('stroke-width', '0.75');
-          text.setAttribute('paint-order', 'stroke fill');
-        } else {
-          text.setAttribute('fill', (obj.style && 'fill' in obj.style && obj.style.fill) || '#eaeaea');
-          const fs = (obj.style && 'fontSize' in obj.style && obj.style.fontSize) || 14;
-          text.setAttribute('font-size', String(fs));
-        }
-        text.setAttribute('font-family', 'system-ui, sans-serif');
-        text.textContent = obj.text || obj.label || 'Note';
-        g.appendChild(text);
       }
-
-      if (selectedId === obj.id && showHandles && !obj.locked) {
-        const ends = resolveEndpoints(obj, index, this.proj);
-        if (ends) {
-          for (const [x, y] of [
-            [ends.x1, ends.y1],
-            [ends.x2, ends.y2],
-          ] as const) {
-            const h = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-            h.setAttribute('cx', String(x));
-            h.setAttribute('cy', String(y));
-            h.setAttribute('r', '6');
-            h.setAttribute('fill', '#fff');
-            h.setAttribute('stroke', '#333');
-            h.setAttribute('data-wbp-handle', 'endpoint');
-            g.appendChild(h);
-          }
-        } else {
-          const p = resolvePoint(obj, index, this.proj);
-          if (p) {
-            const h = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-            h.setAttribute('cx', String(p.x));
-            h.setAttribute('cy', String(p.y));
-            h.setAttribute('r', '6');
-            h.setAttribute('fill', '#fff');
-            h.setAttribute('stroke', '#333');
-            h.setAttribute('data-wbp-handle', 'move');
-            g.appendChild(h);
-          }
-        }
-      }
-
-      root.appendChild(g);
-    }
-    }
-
-    const pickDbg =
-      showPlansOnMap && WBP_OVERLAY_DEV_DEBUG ? getPickDebugMarkers() : null;
-    if (pickDbg) {
-      const dg = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-      dg.id = 'wbp-pick-debug';
-      dg.setAttribute('pointer-events', 'none');
-      const cyan = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-      cyan.setAttribute('cx', String(pickDbg.clickClient.x));
-      cyan.setAttribute('cy', String(pickDbg.clickClient.y));
-      cyan.setAttribute('r', '9');
-      cyan.setAttribute('fill', 'rgba(0, 255, 255, 0.4)');
-      cyan.setAttribute('stroke', '#00ffff');
-      cyan.setAttribute('stroke-width', '2');
-      dg.appendChild(cyan);
-      if (pickDbg.roundTripScreen) {
-        const yel = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-        yel.setAttribute('cx', String(pickDbg.roundTripScreen.x));
-        yel.setAttribute('cy', String(pickDbg.roundTripScreen.y));
-        yel.setAttribute('r', '8');
-        yel.setAttribute('fill', 'rgba(255, 255, 0, 0.45)');
-        yel.setAttribute('stroke', '#ffff00');
-        yel.setAttribute('stroke-width', '2');
-        dg.appendChild(yel);
-      }
-      if (pickDbg.hitCentroidScreen) {
-        const grn = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-        grn.setAttribute('cx', String(pickDbg.hitCentroidScreen.x));
-        grn.setAttribute('cy', String(pickDbg.hitCentroidScreen.y));
-        grn.setAttribute('r', '10');
-        grn.setAttribute('fill', 'rgba(0, 255, 100, 0.4)');
-        grn.setAttribute('stroke', '#00ff66');
-        grn.setAttribute('stroke-width', '2');
-        dg.appendChild(grn);
-      }
-      root.appendChild(dg);
-    }
-
-    if (showPlansOnMap && WBP_OVERLAY_DEV_DEBUG && index && WBP_DEBUG_TOPOLOGY_OUTLINE_REGION_ID) {
-      const tr = index.regions.find((r) => r.regionId === WBP_DEBUG_TOPOLOGY_OUTLINE_REGION_ID);
-      if (tr) {
-        const tg = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-        tg.id = 'wbp-topo-debug-outline';
-        tg.setAttribute('pointer-events', 'none');
-        let ringIdx = 0;
-        for (const ring of regionOuterRingsForDebug(tr)) {
-          if (ring.length < 2) continue;
-          const segs: string[] = [];
-          for (let i = 0; i < ring.length; i++) {
-            const ll = ring[i]!;
-            const s = this.proj.lngLatToScreen(ll[0], ll[1]);
-            segs.push(`${i === 0 ? 'M' : 'L'}${s.x},${s.y}`);
-          }
-          segs.push('Z');
-          const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-          path.setAttribute('d', segs.join(' '));
-          path.setAttribute('fill', 'none');
-          path.setAttribute('stroke', '#ff00ff');
-          path.setAttribute('stroke-width', '2.5');
-          if (ringIdx++ > 0) path.setAttribute('stroke-dasharray', '8 4');
-          tg.appendChild(path);
-        }
-        root.appendChild(tg);
-      }
-    }
-
-    if (
-      showPlansOnMap &&
-      planningMode &&
-      !briefingMode &&
-      model.pendingTwoRegionFromId &&
-      index &&
-      (tool === 'attack_arrow' || tool === 'support_arrow' || tool === 'defense_line')
-    ) {
-      const c = getCentroid(index, model.pendingTwoRegionFromId);
-      if (c) {
-        const src = this.proj.lngLatToScreen(c[0], c[1]);
-        const rawMouse = model.pointerClient;
-        const mouseRaw = rawMouse ? { x: rawMouse.x, y: rawMouse.y } : null;
-        const mouseRender =
-          rawMouse != null
-            ? WBP_CLAMP_PREVIEW_MOUSE
-              ? clampToViewportCss(rawMouse.x, rawMouse.y)
-              : { x: rawMouse.x, y: rawMouse.y }
-            : null;
-
-        const now = Date.now();
-        if (WBP_OVERLAY_DEV_DEBUG && now - lastWbpPreviewLogAt > WBP_PREVIEW_LOG_MS) {
-          lastWbpPreviewLogAt = now;
-          console.log('[WBP preview]', {
-            sourceRegionId: model.pendingTwoRegionFromId,
-            sourceCentroid: [c[0], c[1]] as [number, number],
-            sourceScreen: { x: src.x, y: src.y },
-            mouseScreenRaw: mouseRaw,
-            mouseScreenForRender: mouseRender,
-            mouseConvention:
-              'viewport CSS pixels from PointerEvent.clientX/clientY only (not SVG-local, not pageX)',
-            projectionMode: projectionModeLabel(this.proj),
-          });
-        }
-
-        const pg = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-        pg.id = 'wbp-pending-preview';
-        pg.setAttribute('pointer-events', 'none');
-
-        const srcDot = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-        srcDot.setAttribute('cx', String(src.x));
-        srcDot.setAttribute('cy', String(src.y));
-        srcDot.setAttribute('r', '8');
-        srcDot.setAttribute('fill', 'rgba(255, 120, 0, 0.55)');
-        srcDot.setAttribute('stroke', '#ff8c00');
-        srcDot.setAttribute('stroke-width', '2');
-        pg.appendChild(srcDot);
-
-        if (mouseRender) {
-          const mouseDot = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-          mouseDot.setAttribute('cx', String(mouseRender.x));
-          mouseDot.setAttribute('cy', String(mouseRender.y));
-          mouseDot.setAttribute('r', '6');
-          mouseDot.setAttribute('fill', 'rgba(0, 220, 255, 0.45)');
-          mouseDot.setAttribute('stroke', '#00e0ff');
-          mouseDot.setAttribute('stroke-width', '2');
-          pg.appendChild(mouseDot);
-
-          const pl = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-          pl.setAttribute('d', linePath(src.x, src.y, mouseRender.x, mouseRender.y));
-          pl.setAttribute('stroke', 'rgba(255, 200, 120, 0.85)');
-          pl.setAttribute('stroke-width', '1.5');
-          pl.setAttribute('stroke-dasharray', '6 4');
-          pl.setAttribute('fill', 'none');
-          pl.setAttribute('stroke-linecap', 'round');
-          pg.appendChild(pl);
-        }
-
-        root.appendChild(pg);
-      }
-    }
-
-    if (WBP_DEBUG_LAYOUT) {
-      let dbg = this.svg.querySelector('#wbp-debug-probe') as SVGCircleElement | null;
-      if (!dbg) {
-        dbg = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-        dbg.id = 'wbp-debug-probe';
-        dbg.setAttribute('r', '10');
-        dbg.setAttribute('fill', '#ff0000');
-        dbg.setAttribute('stroke', '#ffffff');
-        dbg.setAttribute('stroke-width', '2');
-        dbg.setAttribute('pointer-events', 'none');
-        this.svg.appendChild(dbg);
-      }
-      dbg.setAttribute('cx', '100');
-      dbg.setAttribute('cy', '100');
+      if (obj.label) haloText(g, obj.label, { x: p.x + 18, y: p.y + 4 }, { size: 13, color: '#ffffff' });
+      if (editable) this.handle(g, p, 'move');
     } else {
-      this.svg.querySelector('#wbp-debug-probe')?.remove();
+      const p = this.notePoint(index, obj);
+      if (!p) return;
+      const size = obj.style?.fontSize ?? 14;
+      const text = obj.text.trim() || obj.label || 'Note';
+      el('circle', { cx: p.x, cy: p.y, r: 4, fill: color, stroke: '#0a0c12', 'stroke-width': 1.5 }, g);
+      haloText(g, text, { x: p.x + 9, y: p.y - 7 }, { size, color });
+      // The text bounding box is only known after layout, so the hit area is a generous estimate.
+      const lines = text.split('\n');
+      const longest = Math.max(...lines.map((l) => l.length));
+      el(
+        'rect',
+        {
+          x: p.x - 6,
+          y: p.y - 7 - size,
+          width: Math.min(600, longest * size * 0.62 + 20),
+          height: lines.length * size * 1.2 + 12,
+          class: 'wbp-hit',
+        },
+        g,
+      );
+      if (selected && state.editing) el('circle', { cx: p.x, cy: p.y, r: 9, class: 'wbp-halo-fill' }, g);
+      if (editable) this.handle(g, p, 'move');
     }
 
-    if (WBP_OVERLAY_DEV_DEBUG && this.proj instanceof WarEraMapProjection) {
-      const ctr = this.proj.debugMapCenterScreen();
-      let yc = this.svg.querySelector('#wbp-debug-map-center') as SVGCircleElement | null;
-      if (ctr) {
-        if (!yc) {
-          yc = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-          yc.id = 'wbp-debug-map-center';
-          yc.setAttribute('r', '12');
-          yc.setAttribute('fill', '#ffff00');
-          yc.setAttribute('stroke', '#333');
-          yc.setAttribute('stroke-width', '2');
-          yc.setAttribute('pointer-events', 'none');
-          this.svg.appendChild(yc);
-        }
-        yc.setAttribute('cx', String(ctr.x));
-        yc.setAttribute('cy', String(ctr.y));
-      }
-    } else {
-      this.svg.querySelector('#wbp-debug-map-center')?.remove();
+    this.root.appendChild(g);
+  }
+
+  private handle(parent: Element, at: Pt, kind: 'from' | 'to' | 'move'): void {
+    el('circle', { cx: at.x, cy: at.y, r: 7, class: 'wbp-handle', 'data-wbp-handle': kind }, parent);
+  }
+
+  private renderPreview(state: RenderState): void {
+    const p = state.preview;
+    if (!p || !state.index) return;
+    const from = this.anchorOf(state.index, p.fromRegionId);
+    if (!from) return;
+    const g = el('g', { class: 'wbp-preview' }, this.root);
+    const color = OBJECT_KINDS[p.type].color;
+    el(
+      'circle',
+      { cx: from.x, cy: from.y, r: 9, fill: color, 'fill-opacity': 0.35, stroke: color, 'stroke-width': 2 },
+      g,
+    );
+    if (p.pointer) {
+      el(
+        'path',
+        {
+          d: linePath(from, p.pointer),
+          stroke: color,
+          'stroke-width': 2,
+          'stroke-dasharray': '6 5',
+          'stroke-linecap': 'round',
+          fill: 'none',
+        },
+        g,
+      );
     }
+  }
+
+  private renderHover(state: RenderState): void {
+    if (!state.hover) return;
+    const g = el('g', { class: 'wbp-preview' }, this.root);
+    haloText(
+      g,
+      state.hover.name,
+      { x: state.hover.pointer.x + 14, y: state.hover.pointer.y + 26 },
+      {
+        size: 12,
+        color: '#ffe8a3',
+      },
+    );
+  }
+
+  /** Plan name, time and legend in the top-left corner of briefing screenshots. */
+  private renderCaption(caption: BriefingCaption): void {
+    const g = el('g', { class: 'wbp-caption' }, this.root);
+    const pad = 14;
+    const x = 20 + pad;
+    let y = 20 + pad + 16;
+    const texts: SVGTextElement[] = [];
+    const line = (content: string, size: number, color: string, weight: number, dx = 0): SVGTextElement => {
+      const t = el(
+        'text',
+        { x: x + dx, y, 'font-size': size, 'font-weight': weight, fill: color, class: 'wbp-text' },
+        g,
+      );
+      t.textContent = content;
+      texts.push(t);
+      return t;
+    };
+    line(caption.title, 18, '#ffffff', 700);
+    y += 20;
+    line(caption.subtitle, 12, '#aab4c8', 500);
+    for (const item of caption.legend) {
+      y += 22;
+      el('rect', { x, y: y - 10, width: 18, height: 5, rx: 2, fill: item.color }, g);
+      line(item.label, 13, '#e8eaef', 500, 28);
+    }
+    const width = Math.max(...texts.map((t) => t.getComputedTextLength() + Number(t.getAttribute('x')) - x));
+    const card = el('rect', {
+      x: 20,
+      y: 20,
+      width: width + pad * 2,
+      height: y - 20 + pad,
+      rx: 10,
+      fill: 'rgba(10, 12, 18, 0.82)',
+      stroke: 'rgba(255, 255, 255, 0.12)',
+    });
+    g.insertBefore(card, g.firstChild);
+  }
+
+  /** Returns the id of an arrowhead marker in `color`, creating it on first use. */
+  private arrowhead(color: string): string {
+    let hash = 0;
+    for (let i = 0; i < color.length; i++) hash = (hash * 31 + color.charCodeAt(i)) | 0;
+    const id = `wbp-arrowhead-${(hash >>> 0).toString(36)}`;
+    if (!this.markers.has(id)) {
+      this.markers.add(id);
+      const marker = el(
+        'marker',
+        {
+          id,
+          viewBox: '0 0 10 10',
+          refX: 6,
+          refY: 5,
+          markerWidth: 4.5,
+          markerHeight: 4.5,
+          orient: 'auto-start-reverse',
+          markerUnits: 'strokeWidth',
+        },
+        this.defs,
+      );
+      el('path', { d: 'M0,0 L10,5 L0,10 L2.5,5 z', fill: color }, marker);
+    }
+    return id;
   }
 }

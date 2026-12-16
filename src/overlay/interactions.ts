@@ -1,550 +1,312 @@
 /**
- * Pointer + keyboard interactions: selection, tool flows, dragging endpoints / point anchors.
+ * Pointer handling for planning mode.
+ *
+ * Placement never blocks map navigation: the map keeps receiving drags (pan) and wheel events (zoom). Only a
+ * plain click on the map surface, with a placement tool active, is intercepted and turned into a placement.
+ * With the select tool, plan objects are clickable and their handles can be dragged between regions.
  */
 
+import type { ConnectorObject, PlanObject, ToolId } from '@/model/types';
+import { OBJECT_KINDS } from '@/model/objectKinds';
+import type { Region, RegionIndex } from '@/geometry/topology';
+import { findRegionAt } from '@/geometry/topology';
+import type { MapProjection, ScreenPoint } from '@/map/projection';
 import type { PlanStore } from '@/store/planStore';
-import type { MapProjectionAdapter } from '@/map/projection';
-import { WarEraMapProjection } from '@/map/projection';
-import type { RegionSpatialIndex } from '@/geometry/topology';
-import { findRegionContainingLngLat } from '@/geometry/topology';
-import { WBP_OVERLAY_DEV_DEBUG } from '@/config/overlayDebug';
-import { clearPickDebugMarkers, setPickDebugMarkers } from '@/overlay/pickDebug';
-import type { PlanObject, ToolId } from '@/model/types';
 import { newId, nowIso } from '@/util/ids';
 
-export interface InteractionContext {
+/** Max pointer travel (px) for a press to count as a click rather than a map drag. */
+const CLICK_SLOP_PX = 6;
+
+export interface InteractionHost {
   store: PlanStore;
-  proj: MapProjectionAdapter;
-  getIndex: () => RegionSpatialIndex | null;
-  getPlanningMode: () => boolean;
-  getBriefingMode: () => boolean;
-  /** Map plans visible (panel expanded, not minimal UI). False during collapsed strip / minimal mode. */
-  getPlansVisibleOnMap: () => boolean;
-  getTool: () => ToolId;
-  setTool: (t: ToolId) => void;
-  getSelectedId: () => string | null;
-  setSelectedId: (id: string | null) => void;
-  requestRedraw: () => void;
-  /** Top SVG element (full viewport). */
+  projection: MapProjection;
   svg: SVGSVGElement;
-  /** Transparent rect for map picks when tools need empty-space clicks. */
-  hitLayer: SVGRectElement;
+  getIndex(): RegionIndex | null;
+  /** Planning mode on, not capturing, map and regions available. */
+  canEdit(): boolean;
+  getTool(): ToolId;
+  getSelectedId(): string | null;
+  /** Selects an object; `keepTool` leaves the current tool active (used right after placing). */
+  select(id: string | null, keepTool?: boolean): void;
+  /** Layer new objects go to, or null when none is writable. */
+  getTargetLayerId(): string | null;
+  /** Something visual changed (preview, hover); redraw the overlay. */
+  requestRender(): void;
+  notify(message: string, tone?: 'info' | 'error'): void;
+  /** A note was just placed; let the user type its text. */
+  onNoteCreated(id: string): void;
 }
 
-type PendingTwoRegion = { from: string };
-
-function projModeLabel(p: MapProjectionAdapter): string {
-  return p instanceof WarEraMapProjection ? p.getProjectionMode() : 'cookie-fallback';
+interface DragState {
+  objectId: string;
+  handle: 'from' | 'to' | 'move';
+  pointerId: number;
 }
 
-function logPickMissDiagnostics(index: RegionSpatialIndex, lng: number, lat: number): void {
-  if (!WBP_OVERLAY_DEV_DEBUG) return;
-  let best: { id: string; d2: number; c: [number, number] } | null = null;
-  for (const [id, c] of index.centroidById) {
-    const d2 = (c[0] - lng) ** 2 + (c[1] - lat) ** 2;
-    if (!best || d2 < best.d2) best = { id, d2, c };
-  }
-  const invalidGeo =
-    !Number.isFinite(lng) ||
-    !Number.isFinite(lat) ||
-    Math.abs(lat) > 90 ||
-    Math.abs(lng) > 180;
-  const wildlyOff = best != null && Math.sqrt(best.d2) > 25 && !invalidGeo;
-  console.log('[WBP pick miss]', {
-    nearestCentroidRegionId: best?.id ?? null,
-    nearestCentroidLngLat: best?.c ?? null,
-    distanceDegApprox: best ? Math.sqrt(best.d2) : null,
-    queryLngLat: { lng, lat },
-    invalidGeo,
-    wildlyOffLikelyProjection: wildlyOff ? 'click maps to lng/lat far from all centroids' : undefined,
-  });
-  console.log(
-    '[WBP pick index sample]',
-    index.regions.slice(0, 5).map((r) => ({
-      id: r.regionId,
-      centroid: index.centroidById.get(r.regionId),
-    })),
-  );
+/** True for events on the map itself (not on map controls or page UI). */
+export function isMapSurface(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  if (!target.closest('#map, .maplibregl-map, .mapboxgl-map')) return false;
+  return !target.closest('.maplibregl-ctrl, .mapboxgl-ctrl, button, a, input, textarea, select');
 }
 
 export class PlanInteractions {
-  private pending: PendingTwoRegion | null = null;
-  private pendingRedrawRaf = false;
-  private lastPendingPointerLogAt = 0;
-  private drag:
-    | {
-        objectId: string;
-        kind: 'endpointA' | 'endpointB' | 'movePoint';
-      }
-    | null = null;
+  private pendingFrom: string | null = null;
+  private pointer: ScreenPoint | null = null;
+  private hoverRegion: Region | null = null;
+  private pressStart: ScreenPoint | null = null;
+  private drag: DragState | null = null;
+  private readonly disposers: (() => void)[] = [];
 
-  constructor(private ctx: InteractionContext) {
-    this.onPointerDown = this.onPointerDown.bind(this);
-    this.onPointerMove = this.onPointerMove.bind(this);
-    this.onPointerUp = this.onPointerUp.bind(this);
-    this.ctx.svg.addEventListener('pointerdown', this.onPointerDown);
-    window.addEventListener('pointermove', this.onPointerMove);
-    window.addEventListener('pointerup', this.onPointerUp);
+  constructor(private readonly host: InteractionHost) {
+    const on = <K extends keyof WindowEventMap>(
+      target: Window | SVGSVGElement,
+      type: K,
+      fn: (ev: WindowEventMap[K]) => void,
+      capture: boolean,
+    ): void => {
+      target.addEventListener(type, fn as EventListener, capture);
+      this.disposers.push(() => target.removeEventListener(type, fn as EventListener, capture));
+    };
+    on(window, 'pointerdown', (e) => this.onWindowPointerDown(e), true);
+    on(window, 'click', (e) => this.onWindowClick(e), true);
+    on(window, 'pointermove', (e) => this.onPointerMove(e), true);
+    on(host.svg, 'pointerdown', (e) => this.onObjectPointerDown(e), false);
+    on(host.svg, 'pointermove', (e) => this.onDragMove(e), false);
+    on(host.svg, 'pointerup', (e) => this.endDrag(e), false);
+    on(host.svg, 'pointercancel', (e) => this.endDrag(e), false);
+    // Capture can also end without a pointerup, e.g. when the overlay is hidden mid-drag.
+    on(host.svg, 'lostpointercapture', (e) => this.endDrag(e), false);
+    on(host.svg, 'wheel', (e) => this.forwardWheel(e), false);
   }
 
   dispose(): void {
-    this.ctx.svg.removeEventListener('pointerdown', this.onPointerDown);
-    window.removeEventListener('pointermove', this.onPointerMove);
-    window.removeEventListener('pointerup', this.onPointerUp);
+    this.endDrag();
+    for (const d of this.disposers.splice(0)) d();
   }
 
-  /** First region picked for Attack/Support/Defense (awaiting second click). */
-  getPendingFromRegionId(): string | null {
-    return this.pending?.from ?? null;
+  /** First region of a two-region placement, if one is pending. */
+  get pendingFromRegionId(): string | null {
+    return this.pendingFrom;
   }
 
-  resetPending(): void {
-    this.pending = null;
+  get pointerPosition(): ScreenPoint | null {
+    return this.pointer;
   }
 
-  setHitLayerActive(on: boolean): void {
-    this.ctx.hitLayer.style.pointerEvents = on ? 'auto' : 'none';
+  get hoveredRegion(): Region | null {
+    return this.hoverRegion;
   }
 
-  private onPointerDown(ev: PointerEvent): void {
-    if (!this.ctx.getPlanningMode() || this.ctx.getBriefingMode()) return;
-    if (!this.ctx.getPlansVisibleOnMap()) return;
-    const target = ev.target as Element | null;
-    if (!target) return;
+  /** Ends any drag and pending placement, e.g. when planning mode is turned off. */
+  reset(): void {
+    this.endDrag();
+    this.cancelPending();
+    this.hoverRegion = null;
+    this.pointer = null;
+  }
 
-    if (target === this.ctx.hitLayer || (target as Element).id === 'wbp-hit-layer') {
-      void this.runMapPick(ev);
+  /** Cancels a half-finished two-region placement. Returns true if there was one. */
+  cancelPending(): boolean {
+    if (!this.pendingFrom) return false;
+    this.pendingFrom = null;
+    this.host.requestRender();
+    return true;
+  }
+
+  private placementTool(): Exclude<ToolId, 'select'> | null {
+    const tool = this.host.getTool();
+    return tool !== 'select' && this.host.canEdit() ? tool : null;
+  }
+
+  private regionAt(x: number, y: number): Region | null {
+    const index = this.host.getIndex();
+    const geo = this.host.projection.unproject(x, y);
+    return index && geo ? findRegionAt(index, geo.lng, geo.lat) : null;
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Placement on the map
+  // ---------------------------------------------------------------------------------------------
+
+  private onWindowPointerDown(ev: PointerEvent): void {
+    this.pressStart = ev.button === 0 && isMapSurface(ev.target) ? { x: ev.clientX, y: ev.clientY } : null;
+  }
+
+  private onWindowClick(ev: MouseEvent): void {
+    const start = this.pressStart;
+    this.pressStart = null;
+    if (ev.button !== 0 || !isMapSurface(ev.target)) return;
+    const isClick = !!start && Math.hypot(ev.clientX - start.x, ev.clientY - start.y) <= CLICK_SLOP_PX;
+
+    const tool = this.placementTool();
+    if (!tool) {
+      // Select tool: clicking empty map clears the selection; the game still receives the click.
+      if (isClick && this.host.canEdit() && this.host.getSelectedId()) this.host.select(null);
       return;
     }
+    if (!isClick) return;
+    // Keep the game from treating the placement click as its own (e.g. opening a region panel).
+    ev.preventDefault();
+    ev.stopPropagation();
 
-    const g = target.closest?.('[data-wbp-id]') as SVGGElement | null;
-    if (g) {
-      const id = g.getAttribute('data-wbp-id');
-      if (!id) return;
-      const handle = target.closest?.('[data-wbp-handle]') as SVGCircleElement | null;
-      if (handle) {
-        const kind = handle.getAttribute('data-wbp-handle');
-        const plan = this.ctx.store.getActivePlan();
-        if (!plan) return;
-        const obj = plan.objects.find((o) => o.id === id);
-        if (!obj || obj.locked) return;
-        if (kind === 'endpoint') {
-          const which = this.endpointFromEvent(ev, obj);
-          if (!which) return;
-          this.drag = { objectId: id, kind: which };
-        } else if (kind === 'move') {
-          this.drag = { objectId: id, kind: 'movePoint' };
-        }
-        ev.preventDefault();
-        ev.stopPropagation();
-        return;
-      }
-
-      if (this.ctx.getTool() === 'select') {
-        this.ctx.setSelectedId(id);
-        this.updateHitLayerForTool();
-        this.ctx.requestRedraw();
-        ev.preventDefault();
-        ev.stopPropagation();
-      }
-    }
-  }
-
-  private endpointFromEvent(
-    ev: PointerEvent,
-    obj: PlanObject,
-  ): 'endpointA' | 'endpointB' | null {
-    if (obj.type !== 'attack_arrow' && obj.type !== 'support_arrow' && obj.type !== 'defense_line') {
-      return null;
-    }
-    const index = this.ctx.getIndex();
-    if (!index) return null;
-    const { proj } = this.ctx;
-    const a = index.centroidById.get(obj.fromRegionId);
-    const b = index.centroidById.get(obj.toRegionId);
-    if (!a || !b) return null;
-    const p1 = proj.lngLatToScreen(a[0], a[1]);
-    const p2 = proj.lngLatToScreen(b[0], b[1]);
-    const d1 = (ev.clientX - p1.x) ** 2 + (ev.clientY - p1.y) ** 2;
-    const d2 = (ev.clientX - p2.x) ** 2 + (ev.clientY - p2.y) ** 2;
-    return d1 <= d2 ? 'endpointA' : 'endpointB';
-  }
-
-  private async runMapPick(ev: PointerEvent): Promise<void> {
-    if (!WBP_OVERLAY_DEV_DEBUG) clearPickDebugMarkers();
-
-    const tool = this.ctx.getTool();
-    const planningMode = this.ctx.getPlanningMode();
-    const hitLayerActive = this.ctx.hitLayer.style.pointerEvents === 'auto';
-    const index = this.ctx.getIndex();
-    const hasIndex = !!index && index.regions.length > 0;
-
-    if (WBP_OVERLAY_DEV_DEBUG) {
-      console.log('[WBP pick start]', {
-        tool,
-        clientX: ev.clientX,
-        clientY: ev.clientY,
-        planningMode,
-        hitLayerActive,
-        hasIndex,
-        regionCount: index?.regions.length ?? 0,
-      });
-    }
-
-    const x = ev.clientX;
-    const y = ev.clientY;
-    const proj = this.ctx.proj;
-    let geo: { lng: number; lat: number };
-    let roundTrip: { x: number; y: number };
-    let projectionMode: string;
-
-    if (proj instanceof WarEraMapProjection) {
-      geo = await proj.unprojectScreenCss(x, y);
-      const rt = await proj.projectLngLatBridgeCss(geo.lng, geo.lat);
-      roundTrip = { x: rt.x, y: rt.y };
-      const errorPx = Math.hypot(rt.x - x, rt.y - y);
-      const um = proj.getLastUnprojectMode();
-      projectionMode =
-        um === 'bridge-unproject' && rt.mode === 'bridge-project'
-          ? 'bridge-roundtrip'
-          : um === 'dom-math-reconstructed' || um === 'payload-webmercator-reconstructed'
-            ? 'reconstructed-pick'
-            : 'cookie-fallback';
-      if (WBP_OVERLAY_DEV_DEBUG) {
-        console.log('[WBP roundtrip]', {
-          raw: { x, y },
-          geo,
-          roundTrip,
-          errorPx,
-          projectionMode,
-        });
-      }
-    } else {
-      geo = proj.screenToLngLat(x, y);
-      const rt = proj.lngLatToScreen(geo.lng, geo.lat);
-      roundTrip = { x: rt.x, y: rt.y };
-      const errorPx = Math.hypot(rt.x - x, rt.y - y);
-      projectionMode = 'cookie-fallback';
-      if (WBP_OVERLAY_DEV_DEBUG) {
-        console.log('[WBP roundtrip]', {
-          raw: { x, y },
-          geo,
-          roundTrip,
-          errorPx,
-          projectionMode,
-        });
-      }
-    }
-
-    if (WBP_OVERLAY_DEV_DEBUG) {
-      console.log('[WBP pick projected]', { x, y, lng: geo.lng, lat: geo.lat });
-    }
-
-    if (!index || index.regions.length === 0) {
-      if (WBP_OVERLAY_DEV_DEBUG) {
-        setPickDebugMarkers({
-          clickClient: { x, y },
-          roundTripScreen: roundTrip,
-          hitCentroidScreen: null,
-        });
-      }
-      this.ctx.requestRedraw();
-      return;
-    }
-
-    const { lng, lat } = geo;
-    let regionId = findRegionContainingLngLat(index, lng, lat, {
-      debugPick: WBP_OVERLAY_DEV_DEBUG,
-    });
-    if (WBP_OVERLAY_DEV_DEBUG) {
-      console.log('[WBP pick region]', { lng, lat, regionId });
-    }
-
-    if (!regionId) {
-      logPickMissDiagnostics(index, lng, lat);
-      if (WBP_OVERLAY_DEV_DEBUG) {
-        console.warn('[WBP pick] no region for click (nearest-centroid fallback disabled)');
-        setPickDebugMarkers({
-          clickClient: { x, y },
-          roundTripScreen: roundTrip,
-          hitCentroidScreen: null,
-        });
-      }
-      this.ctx.requestRedraw();
-      return;
-    }
-
-    const hitC = index.centroidById.get(regionId);
-    const hitCentroidScreen = hitC ? this.ctx.proj.lngLatToScreen(hitC[0], hitC[1]) : null;
-    if (WBP_OVERLAY_DEV_DEBUG) {
-      setPickDebugMarkers({
-        clickClient: { x, y },
-        roundTripScreen: roundTrip,
-        hitCentroidScreen: hitCentroidScreen
-          ? { x: hitCentroidScreen.x, y: hitCentroidScreen.y }
-          : null,
-      });
-    }
-
-    const plan = this.ctx.store.getActivePlan();
+    const plan = this.host.store.getActivePlan();
+    const layerId = this.host.getTargetLayerId();
     if (!plan) return;
-    const planId = plan.meta.id;
-    const defaultLayer = [...plan.layers].sort((a, b) => a.order - b.order)[0];
-    if (!defaultLayer) return;
-
-    const t = nowIso();
-
-    if (tool === 'attack_arrow' || tool === 'support_arrow' || tool === 'defense_line') {
-      if (!this.pending) {
-        this.pending = { from: regionId };
-        this.updateHitLayerForTool();
-        this.ctx.requestRedraw();
-        return;
-      }
-      const from = this.pending.from;
-      this.pending = null;
-      if (from === regionId) return;
-      const base = {
-        id: newId('obj'),
-        layerId: defaultLayer.id,
-        visible: true,
-        locked: false,
-        createdAt: t,
-        updatedAt: t,
-      };
-      if (tool === 'attack_arrow') {
-        this.ctx.store.addObject(planId, {
-          ...base,
-          type: 'attack_arrow',
-          fromRegionId: from,
-          toRegionId: regionId,
-          style: { stroke: '#ff4444', strokeWidth: 3, arrowhead: 'triangle' },
-        });
-      } else if (tool === 'support_arrow') {
-        this.ctx.store.addObject(planId, {
-          ...base,
-          type: 'support_arrow',
-          fromRegionId: from,
-          toRegionId: regionId,
-          style: { stroke: '#44aaff', strokeWidth: 3, arrowhead: 'triangle' },
-        });
-      } else {
-        this.ctx.store.addObject(planId, {
-          ...base,
-          type: 'defense_line',
-          fromRegionId: from,
-          toRegionId: regionId,
-          style: { stroke: '#ffcc33', strokeWidth: 6, dashArray: '10 6' },
-        });
-      }
-      const p = this.ctx.store.getActivePlan();
-      const last = p?.objects[p.objects.length - 1];
-      if (last) this.ctx.setSelectedId(last.id);
-      const ca = index.centroidById.get(from);
-      const cb = index.centroidById.get(regionId);
-      if (WBP_OVERLAY_DEV_DEBUG && ca && cb) {
-        const fromScreen = this.ctx.proj.lngLatToScreen(ca[0], ca[1]);
-        const toScreen = this.ctx.proj.lngLatToScreen(cb[0], cb[1]);
-        console.log('[WBP arrow]', {
-          fromRegionId: from,
-          toRegionId: regionId,
-          fromCentroid: ca,
-          toCentroid: cb,
-          fromScreen,
-          toScreen,
-          projectionMode: projModeLabel(this.ctx.proj),
-        });
-      }
-      this.updateHitLayerForTool();
-      this.ctx.requestRedraw();
-      return;
-    }
-
-    if (tool === 'revolt_marker') {
-      this.ctx.store.addObject(planId, {
-        id: newId('obj'),
-        type: 'revolt_marker',
-        layerId: defaultLayer.id,
-        visible: true,
-        locked: false,
-        regionId,
-        createdAt: t,
-        updatedAt: t,
-        style: { fill: '#aa44ff' },
-      });
-      const p = this.ctx.store.getActivePlan();
-      const last = p?.objects[p.objects.length - 1];
-      if (last) this.ctx.setSelectedId(last.id);
-      this.updateHitLayerForTool();
-      this.ctx.requestRedraw();
-      return;
-    }
-
-    if (tool === 'generic_marker') {
-      this.ctx.store.addObject(planId, {
-        id: newId('obj'),
-        type: 'generic_marker',
-        layerId: defaultLayer.id,
-        visible: true,
-        locked: false,
-        regionId,
-        createdAt: t,
-        updatedAt: t,
-        style: { stroke: '#cccccc', fill: 'rgba(255,255,255,0.15)' },
-      });
-      const p = this.ctx.store.getActivePlan();
-      const last = p?.objects[p.objects.length - 1];
-      if (last) this.ctx.setSelectedId(last.id);
-      this.updateHitLayerForTool();
-      this.ctx.requestRedraw();
+    if (!layerId) {
+      this.host.notify('All layers are locked. Unlock a layer to add objects.', 'error');
       return;
     }
 
     if (tool === 'note') {
-      if (WBP_OVERLAY_DEV_DEBUG) console.log('[WBP note create]', { regionId });
-      this.ctx.store.addObject(planId, {
-        id: newId('obj'),
-        type: 'note',
-        layerId: defaultLayer.id,
-        visible: true,
-        locked: false,
-        text: 'Note',
-        anchor: { kind: 'region_centroid', regionId },
-        createdAt: t,
-        updatedAt: t,
-        style: { fill: '#eaeaea', fontSize: 14 },
-      });
-      const p = this.ctx.store.getActivePlan();
-      const last = p?.objects[p.objects.length - 1];
-      if (last) this.ctx.setSelectedId(last.id);
-      this.updateHitLayerForTool();
-      this.ctx.requestRedraw();
+      // Notes are free annotations: they stay exactly where they were placed, also over water.
+      const geo = this.host.projection.unproject(ev.clientX, ev.clientY);
+      if (geo) this.placeNote(plan.meta.id, layerId, geo.lng, geo.lat);
+      return;
     }
+
+    const region = this.regionAt(ev.clientX, ev.clientY);
+    if (!region) {
+      this.host.notify('No region there. Click on land inside a region.', 'error');
+      return;
+    }
+    this.place(plan.meta.id, layerId, tool, region);
+  }
+
+  private placeNote(planId: string, layerId: string, lng: number, lat: number): void {
+    const obj = this.create(layerId, { type: 'note', text: '', anchor: { kind: 'lng_lat', lng, lat } });
+    if (this.host.store.addObject(planId, obj)) {
+      this.host.select(obj.id, true);
+      this.host.onNoteCreated(obj.id);
+    }
+  }
+
+  private place(
+    planId: string,
+    layerId: string,
+    tool: Exclude<ToolId, 'select' | 'note'>,
+    region: Region,
+  ): void {
+    const { store } = this.host;
+
+    if (OBJECT_KINDS[tool].twoRegions) {
+      if (!this.pendingFrom) {
+        this.pendingFrom = region.id;
+        this.host.requestRender();
+        return;
+      }
+      if (this.pendingFrom === region.id) return;
+      const obj = this.create(layerId, {
+        type: tool as ConnectorObject['type'],
+        fromRegionId: this.pendingFrom,
+        toRegionId: region.id,
+      });
+      this.pendingFrom = null;
+      if (store.addObject(planId, obj)) this.host.select(obj.id, true);
+      return;
+    }
+
+    const obj = this.create(layerId, { type: tool, regionId: region.id });
+    if (store.addObject(planId, obj)) this.host.select(obj.id, true);
+  }
+
+  private create<T extends Partial<PlanObject>>(layerId: string, fields: T): PlanObject {
+    const t = nowIso();
+    return {
+      id: newId('obj'),
+      layerId,
+      visible: true,
+      locked: false,
+      style: { ...OBJECT_KINDS[fields.type!].defaultStyle },
+      createdAt: t,
+      updatedAt: t,
+      ...fields,
+    } as unknown as PlanObject;
   }
 
   private onPointerMove(ev: PointerEvent): void {
-    if (this.pending) {
-      const t = this.ctx.getTool();
-      if (t === 'attack_arrow' || t === 'support_arrow' || t === 'defense_line') {
-        const now = Date.now();
-        if (WBP_OVERLAY_DEV_DEBUG && now - this.lastPendingPointerLogAt > 180) {
-          this.lastPendingPointerLogAt = now;
-          const w = window.innerWidth;
-          const h = window.innerHeight;
-          const cx = ev.clientX;
-          const cy = ev.clientY;
-          const rx = Math.max(0, Math.min(w, cx));
-          const ry = Math.max(0, Math.min(h, cy));
-          console.log('[WBP preview move]', {
-            clientX: cx,
-            clientY: cy,
-            renderedEndpointAfterClamp: { x: rx, y: ry },
-            inViewport: cx >= 0 && cx <= w && cy >= 0 && cy <= h,
-          });
-        }
-        if (!this.pendingRedrawRaf) {
-          this.pendingRedrawRaf = true;
-          requestAnimationFrame(() => {
-            this.pendingRedrawRaf = false;
-            if (this.pending) this.ctx.requestRedraw();
-          });
-        }
+    if (this.drag) return;
+    const tool = this.placementTool();
+    if (!tool) {
+      if (this.hoverRegion || this.pointer) {
+        this.hoverRegion = null;
+        this.pointer = null;
+        this.host.requestRender();
       }
+      return;
     }
+    this.pointer = { x: ev.clientX, y: ev.clientY };
+    const overMap = isMapSurface(ev.target);
+    const region = overMap ? this.regionAt(ev.clientX, ev.clientY) : null;
+    if (region !== this.hoverRegion || this.pendingFrom || overMap) {
+      this.hoverRegion = region;
+      this.host.requestRender();
+    }
+  }
 
+  /** Plan objects sit above the map; pass wheel events through so zooming works anywhere. */
+  private forwardWheel(ev: WheelEvent): void {
+    const canvas = document.querySelector('#map canvas, .maplibregl-canvas, .mapboxgl-canvas');
+    if (!canvas) return;
+    ev.preventDefault();
+    canvas.dispatchEvent(new WheelEvent('wheel', ev));
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Selecting and dragging existing objects
+  // ---------------------------------------------------------------------------------------------
+
+  private onObjectPointerDown(ev: PointerEvent): void {
+    if (ev.button !== 0 || !this.host.canEdit() || this.host.getTool() !== 'select') return;
+    const target = ev.target as Element | null;
+    const group = target?.closest('[data-wbp-id]');
+    const id = group?.getAttribute('data-wbp-id');
+    if (!id) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+
+    const handle = target?.closest('[data-wbp-handle]')?.getAttribute('data-wbp-handle');
+    if (handle === 'from' || handle === 'to' || handle === 'move') {
+      this.drag = { objectId: id, handle, pointerId: ev.pointerId };
+      this.host.svg.setPointerCapture(ev.pointerId);
+      this.host.store.beginGesture();
+      return;
+    }
+    this.host.select(id);
+  }
+
+  private onDragMove(ev: PointerEvent): void {
     const drag = this.drag;
-    if (!drag) return;
-    void this.applyDrag(ev, drag);
-  }
-
-  private async pointerToLngLat(ev: PointerEvent): Promise<{ lng: number; lat: number }> {
-    const p = this.ctx.proj;
-    if (p instanceof WarEraMapProjection) {
-      return p.unprojectScreenCss(ev.clientX, ev.clientY);
-    }
-    return p.screenToLngLat(ev.clientX, ev.clientY);
-  }
-
-  private async applyDrag(
-    ev: PointerEvent,
-    drag: { objectId: string; kind: 'endpointA' | 'endpointB' | 'movePoint' },
-  ): Promise<void> {
-    const plan = this.ctx.store.getActivePlan();
-    if (!plan) return;
-    const obj = plan.objects.find((o) => o.id === drag.objectId);
-    if (!obj) return;
-
-    const { lng, lat } = await this.pointerToLngLat(ev);
-    if (this.drag !== drag) return;
-
-    const index = this.ctx.getIndex();
-    const planId = plan.meta.id;
-
-    if (drag.kind === 'movePoint' && obj.type === 'note') {
-      const rid = index ? findRegionContainingLngLat(index, lng, lat) : null;
-      if (rid) {
-        this.ctx.store.updateObject(planId, obj.id, {
-          anchor: { kind: 'region_centroid', regionId: rid },
-        });
-      } else {
-        this.ctx.store.updateObject(planId, obj.id, {
-          anchor: { kind: 'lng_lat', lng, lat },
-        });
-      }
-      this.ctx.requestRedraw();
+    if (!drag || ev.pointerId !== drag.pointerId) return;
+    if (!this.host.canEdit()) {
+      this.endDrag();
       return;
     }
+    const plan = this.host.store.getActivePlan();
+    const obj = plan?.objects.find((o) => o.id === drag.objectId);
+    if (!plan || !obj) return;
 
-    if (
-      drag.kind === 'movePoint' &&
-      (obj.type === 'revolt_marker' || obj.type === 'generic_marker')
-    ) {
-      const rid = index ? findRegionContainingLngLat(index, lng, lat) : null;
-      if (rid) {
-        this.ctx.store.updateObject(planId, obj.id, { regionId: rid });
-        this.ctx.requestRedraw();
-      }
-      return;
-    }
-
-    if (
-      (drag.kind === 'endpointA' || drag.kind === 'endpointB') &&
-      (obj.type === 'attack_arrow' || obj.type === 'support_arrow' || obj.type === 'defense_line')
-    ) {
-      const rid = index ? findRegionContainingLngLat(index, lng, lat) : null;
-      if (!rid) return;
-      if (drag.kind === 'endpointA') {
-        this.ctx.store.updateObject(planId, obj.id, { fromRegionId: rid });
-      } else {
-        this.ctx.store.updateObject(planId, obj.id, { toRegionId: rid });
-      }
-      this.ctx.requestRedraw();
+    const region = this.regionAt(ev.clientX, ev.clientY);
+    const { store } = this.host;
+    if (drag.handle === 'from' && 'fromRegionId' in obj && region) {
+      if (region.id !== obj.toRegionId) store.updateObject(plan.meta.id, obj.id, { fromRegionId: region.id });
+    } else if (drag.handle === 'to' && 'toRegionId' in obj && region) {
+      if (region.id !== obj.fromRegionId) store.updateObject(plan.meta.id, obj.id, { toRegionId: region.id });
+    } else if (drag.handle === 'move' && obj.type === 'note') {
+      const geo = this.host.projection.unproject(ev.clientX, ev.clientY);
+      if (geo)
+        store.updateObject(plan.meta.id, obj.id, { anchor: { kind: 'lng_lat', lng: geo.lng, lat: geo.lat } });
+    } else if (drag.handle === 'move' && 'regionId' in obj && region) {
+      store.updateObject(plan.meta.id, obj.id, { regionId: region.id });
     }
   }
 
-  private onPointerUp(): void {
+  private endDrag(ev?: PointerEvent): void {
+    const drag = this.drag;
+    if (!drag || (ev && ev.pointerId !== drag.pointerId)) return;
+    // Clear first: releasing capture can dispatch `lostpointercapture`, which calls back into here.
     this.drag = null;
-  }
-
-  /** Call when tool or planning mode changes. */
-  updateHitLayerForTool(): void {
-    if (!this.ctx.getPlanningMode() || this.ctx.getBriefingMode()) {
-      this.setHitLayerActive(false);
-      return;
-    }
-    if (!this.ctx.getPlansVisibleOnMap()) {
-      this.setHitLayerActive(false);
-      return;
-    }
-    const t = this.ctx.getTool();
-    const needs =
-      t === 'attack_arrow' ||
-      t === 'support_arrow' ||
-      t === 'defense_line' ||
-      t === 'revolt_marker' ||
-      t === 'generic_marker' ||
-      t === 'note' ||
-      !!this.pending;
-    this.setHitLayerActive(needs);
+    this.host.store.endGesture();
+    if (this.host.svg.hasPointerCapture(drag.pointerId)) this.host.svg.releasePointerCapture(drag.pointerId);
   }
 }

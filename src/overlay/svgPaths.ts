@@ -1,43 +1,41 @@
 /**
- * SVG path generation for tactical shapes (framework-agnostic geometry → path d strings).
+ * Path geometry for tactical shapes, in screen space.
  */
 
-export function quadraticArrowPath(
-  x1: number,
-  y1: number,
-  x2: number,
-  y2: number,
-  bend = 0.15,
-): string {
-  const mx = (x1 + x2) / 2;
-  const my = (y1 + y2) / 2;
-  const dx = x2 - x1;
-  const dy = y2 - y1;
-  const len = Math.hypot(dx, dy) || 1;
-  const nx = -dy / len;
-  const ny = dx / len;
-  const cx = mx + nx * len * bend;
-  const cy = my + ny * len * bend;
-  return `M ${x1} ${y1} Q ${cx} ${cy} ${x2} ${y2}`;
+export interface Pt {
+  x: number;
+  y: number;
 }
 
-export function linePath(x1: number, y1: number, x2: number, y2: number): string {
-  return `M ${x1} ${y1} L ${x2} ${y2}`;
+/** Control point of a quadratic curve bowed sideways by `bend` × the chord length. */
+export function curveControlPoint(a: Pt, b: Pt, bend: number): Pt {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  return { x: (a.x + b.x) / 2 - dy * bend, y: (a.y + b.y) / 2 + dx * bend };
 }
 
-/** Unit tangent at end of quadratic Bezier Q: start, control, end. */
-export function quadTangentAtEnd(
-  _x0: number,
-  _y0: number,
-  cx: number,
-  cy: number,
-  x1: number,
-  y1: number,
-): { x: number; y: number } {
-  return { x: x1 - cx, y: y1 - cy };
+export function curvePath(a: Pt, b: Pt, bend: number): string {
+  const c = curveControlPoint(a, b, bend);
+  return `M${a.x},${a.y} Q${c.x},${c.y} ${b.x},${b.y}`;
 }
 
-export function normalize(v: { x: number; y: number }): { x: number; y: number } {
-  const l = Math.hypot(v.x, v.y) || 1;
-  return { x: v.x / l, y: v.y / l };
+/** Point halfway along the quadratic curve used by {@link curvePath}. */
+export function curveMidpoint(a: Pt, b: Pt, bend: number): Pt {
+  const c = curveControlPoint(a, b, bend);
+  return { x: 0.25 * a.x + 0.5 * c.x + 0.25 * b.x, y: 0.25 * a.y + 0.5 * c.y + 0.25 * b.y };
+}
+
+export function linePath(a: Pt, b: Pt): string {
+  return `M${a.x},${a.y} L${b.x},${b.y}`;
+}
+
+/** Five-pointed star centered on `c`. */
+export function starPath(c: Pt, outer: number, inner: number): string {
+  let d = '';
+  for (let i = 0; i < 10; i++) {
+    const r = i % 2 === 0 ? outer : inner;
+    const a = -Math.PI / 2 + (i * Math.PI) / 5;
+    d += `${i === 0 ? 'M' : 'L'}${c.x + Math.cos(a) * r},${c.y + Math.sin(a) * r}`;
+  }
+  return `${d}Z`;
 }

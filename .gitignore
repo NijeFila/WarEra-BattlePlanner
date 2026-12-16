@@ -1,16 +1,23 @@
+# Dependencies and build output
 node_modules/
 dist/
+release/
+coverage/
+*.zip
+
+# Local data dumps (see scripts/)
+output/
+
+# Logs and environment
 *.log
-.DS_Store
-Thumbs.db
 .env
 .env.*
 !.env.example
 
 # Editor / OS
 .idea/
+.vscode/
 *.swp
 *.swo
-
-# Accidental duplicate build trees (do not commit)
-Battle Planner/
+.DS_Store
+Thumbs.db

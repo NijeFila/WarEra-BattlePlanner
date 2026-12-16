@@ -1,146 +1,580 @@
-/**
- * WarEra-adjacent dark chrome for the planning shell (scoped under #wbp-app-host).
+/*
+ * Planner UI and overlay styles. Everything is scoped under #wbp-app-host (or explicit wbp- classes) so the
+ * game's styles are never affected, and the host itself never blocks the page: only the launcher, the panel and
+ * interactive plan objects receive pointer events.
  */
 
 #wbp-app-host {
-  font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-}
+  --wbp-bg: rgba(13, 16, 23, 0.95);
+  --wbp-surface: #171b25;
+  --wbp-surface-hover: #202636;
+  --wbp-border: #2a3142;
+  --wbp-text: #e8eaef;
+  --wbp-muted: #9aa3b5;
+  --wbp-accent: #4c8dff;
+  --wbp-accent-surface: #213459;
+  --wbp-danger: #ff6b6b;
 
-#wbp-app-host {
   position: fixed;
   inset: 0;
-  z-index: 2147483646;
+  z-index: 2147483000;
+  pointer-events: none;
+  color: var(--wbp-text);
+  font:
+    12px/1.4 system-ui,
+    -apple-system,
+    'Segoe UI',
+    Roboto,
+    sans-serif;
+}
+
+#wbp-app-host *,
+#wbp-app-host *::before,
+#wbp-app-host *::after {
+  box-sizing: border-box;
+}
+
+#wbp-app-host [hidden] {
+  display: none !important;
+}
+
+/* Overlay ---------------------------------------------------------------------------------------- */
+
+#wbp-map-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
   pointer-events: none;
 }
 
+#wbp-map-svg .wbp-text {
+  font-family:
+    system-ui,
+    -apple-system,
+    'Segoe UI',
+    Roboto,
+    sans-serif;
+  user-select: none;
+}
+
+#wbp-map-svg .wbp-hit {
+  fill: transparent;
+  stroke: transparent;
+  pointer-events: none;
+}
+
+#wbp-map-svg .wbp-interactive {
+  cursor: pointer;
+}
+
+#wbp-map-svg .wbp-interactive .wbp-hit {
+  pointer-events: all;
+}
+
+#wbp-map-svg .wbp-halo {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.45);
+  stroke-linecap: round;
+}
+
+#wbp-map-svg .wbp-halo-fill {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.75);
+  stroke-width: 2;
+  stroke-dasharray: 4 3;
+}
+
+#wbp-map-svg .wbp-handle {
+  fill: #ffffff;
+  stroke: #1b2130;
+  stroke-width: 2;
+  pointer-events: none;
+}
+
+#wbp-map-svg .wbp-interactive .wbp-handle {
+  cursor: grab;
+  pointer-events: all;
+}
+
+#wbp-map-svg .wbp-handle:active {
+  cursor: grabbing;
+}
+
+#wbp-map-svg .wbp-preview {
+  pointer-events: none;
+}
+
+/* Placement cursor over the map while a drawing tool is active. */
+html.wbp-placing #map canvas,
+html.wbp-placing .maplibregl-canvas-container.maplibregl-interactive {
+  cursor: crosshair !important;
+}
+
+/* Launcher --------------------------------------------------------------------------------------- */
+
 #wbp-launcher {
-  pointer-events: auto;
   position: fixed;
   top: 10px;
   left: 10px;
-  z-index: 2147483001;
-  padding: 6px 10px;
-  border-radius: 6px;
-  border: 1px solid #333;
-  background: #12141a;
-  color: #e8eaef;
-  font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
+  pointer-events: auto;
+  padding: 6px 12px;
+  border: 1px solid var(--wbp-border);
+  border-radius: 8px;
+  background: var(--wbp-bg);
+  color: var(--wbp-text);
+  font:
+    600 12px/1 system-ui,
+    -apple-system,
+    'Segoe UI',
+    Roboto,
+    sans-serif;
+  letter-spacing: 0.02em;
   cursor: pointer;
   box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45);
 }
 
-#wbp-launcher.wbp-active {
-  outline: 2px solid #4c8dff;
-  outline-offset: 2px;
+#wbp-launcher:hover {
+  background: var(--wbp-surface-hover);
 }
 
+#wbp-launcher.wbp-active {
+  border-color: var(--wbp-accent);
+  box-shadow:
+    0 0 0 1px var(--wbp-accent),
+    0 4px 18px rgba(0, 0, 0, 0.45);
+}
+
+/* Panel ------------------------------------------------------------------------------------------ */
+
 #wbp-panel {
-  pointer-events: auto;
   position: fixed;
   top: 64px;
   right: 12px;
-  width: 300px;
-  max-height: min(640px, calc(100vh - 96px));
-  overflow: auto;
-  z-index: 2147483001;
-  background: rgba(14, 16, 22, 0.94);
-  border: 1px solid #2a2f3a;
-  border-radius: 10px;
-  color: #e8eaef;
-  font-size: 12px;
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.55);
+  width: 316px;
+  max-height: calc(100vh - 88px);
+  display: flex;
+  flex-direction: column;
+  pointer-events: auto;
+  background: var(--wbp-bg);
+  border: 1px solid var(--wbp-border);
+  border-radius: 12px;
+  box-shadow: 0 10px 36px rgba(0, 0, 0, 0.55);
   backdrop-filter: blur(8px);
+  overflow: hidden;
 }
 
-#wbp-panel.wbp-hidden {
-  display: none;
+#wbp-panel .wbp-panel-content {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+#wbp-panel .wbp-header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 8px 8px 14px;
+  background: var(--wbp-bg);
+  border-bottom: 1px solid var(--wbp-border);
 }
 
 #wbp-panel h2 {
-  margin: 0 0 8px;
+  margin: 0;
   font-size: 13px;
+  font-weight: 700;
+}
+
+#wbp-panel h3 {
+  margin: 0 0 8px;
+  color: var(--wbp-muted);
+  font-size: 11px;
   font-weight: 600;
-  color: #cfd6e6;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
 }
 
 #wbp-panel section {
-  padding: 10px 12px;
-  border-bottom: 1px solid #252a35;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--wbp-border);
 }
 
-#wbp-panel label {
-  display: block;
-  margin: 6px 0 2px;
-  color: #9aa3b5;
-  font-size: 11px;
+#wbp-panel section:last-child {
+  border-bottom: 0;
 }
 
-#wbp-panel input[type='text'],
-#wbp-panel textarea,
-#wbp-panel select {
-  width: 100%;
-  box-sizing: border-box;
-  padding: 6px 8px;
-  border-radius: 6px;
-  border: 1px solid #333845;
-  background: #0f1118;
-  color: #e8eaef;
-  font-size: 12px;
+#wbp-panel .wbp-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
 }
 
-#wbp-panel textarea {
-  min-height: 72px;
-  resize: vertical;
-}
-
-#wbp-panel button {
-  margin: 4px 4px 0 0;
-  padding: 6px 10px;
-  border-radius: 6px;
-  border: 1px solid #333845;
-  background: #1a1f2b;
-  color: #e8eaef;
-  font-size: 11px;
-  cursor: pointer;
-}
-
-#wbp-panel button:hover {
-  background: #222838;
-}
-
-#wbp-panel button.wbp-primary {
-  border-color: #3d5a99;
-  background: #24365f;
-}
-
+#wbp-panel .wbp-header-actions,
 #wbp-panel .wbp-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
   align-items: center;
+  gap: 6px;
 }
 
-#wbp-panel .wbp-tool-on {
-  outline: 1px solid #4c8dff;
+#wbp-panel .wbp-row {
+  margin-top: 8px;
 }
 
-#wbp-panel .wbp-map-hint {
-  margin: 8px 0 0;
-  color: #9eb8ff;
+#wbp-panel p {
+  margin: 0;
+}
+
+#wbp-panel .wbp-hint {
+  margin-top: 8px;
+  color: var(--wbp-muted);
   font-size: 11px;
-  line-height: 1.35;
 }
 
-#wbp-map-svg {
-  pointer-events: none;
+#wbp-panel .wbp-note,
+#wbp-panel .wbp-alert {
+  margin: 10px 14px 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--wbp-surface);
+  color: var(--wbp-muted);
 }
 
-#wbp-objects {
-  pointer-events: none;
+#wbp-panel .wbp-alert {
+  margin-bottom: 10px;
+  border: 1px solid rgba(255, 196, 0, 0.35);
+  color: #ffd98a;
 }
 
-#wbp-hit-layer {
-  pointer-events: none;
+#wbp-panel .wbp-inspector .wbp-note {
+  margin: 8px 0 0;
+}
+
+/* Controls */
+
+#wbp-panel button,
+#wbp-panel input,
+#wbp-panel select,
+#wbp-panel textarea {
+  font: inherit;
+  color: var(--wbp-text);
+}
+
+#wbp-panel button {
+  padding: 5px 10px;
+  border: 1px solid var(--wbp-border);
+  border-radius: 7px;
+  background: var(--wbp-surface);
+  cursor: pointer;
+}
+
+#wbp-panel button:hover:not(:disabled) {
+  background: var(--wbp-surface-hover);
+}
+
+#wbp-panel button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+#wbp-panel button:focus-visible,
+#wbp-panel input:focus-visible,
+#wbp-panel select:focus-visible,
+#wbp-panel textarea:focus-visible,
+#wbp-panel summary:focus-visible {
+  outline: 2px solid var(--wbp-accent);
+  outline-offset: 1px;
+}
+
+#wbp-panel button.wbp-primary {
+  border-color: #3b5fa8;
+  background: var(--wbp-accent-surface);
+}
+
+#wbp-panel button.wbp-danger {
+  border-color: rgba(255, 107, 107, 0.5);
+  background: rgba(255, 107, 107, 0.15);
+}
+
+#wbp-panel button.wbp-danger-text {
+  color: var(--wbp-danger);
+}
+
+#wbp-panel button.wbp-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--wbp-accent);
+}
+
+#wbp-panel button.wbp-icon {
+  min-width: 26px;
+  height: 26px;
+  padding: 0 6px;
+  border-color: transparent;
+  background: transparent;
+  line-height: 1;
+}
+
+#wbp-panel button.wbp-icon:hover:not(:disabled) {
+  border-color: var(--wbp-border);
+}
+
+#wbp-panel button.wbp-icon svg {
+  display: block;
+  margin: auto;
+}
+
+#wbp-panel button.wbp-icon:not(.wbp-on) svg[aria-hidden] {
+  color: var(--wbp-muted);
+}
+
+#wbp-panel button.wbp-icon.wbp-on {
+  color: #ffd98a;
+}
+
+#wbp-panel input[type='text'],
+#wbp-panel select,
+#wbp-panel textarea {
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--wbp-border);
+  border-radius: 7px;
+  background: #0d1017;
+}
+
+#wbp-panel textarea {
+  margin-top: 8px;
+  min-height: 56px;
+  resize: vertical;
+}
+
+#wbp-panel .wbp-field {
+  display: block;
+  margin-top: 10px;
+}
+
+#wbp-panel .wbp-field > span {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--wbp-muted);
+  font-size: 11px;
+}
+
+#wbp-panel .wbp-field textarea {
+  margin-top: 0;
+}
+
+#wbp-panel kbd {
+  padding: 0 4px;
+  border: 1px solid var(--wbp-border);
+  border-radius: 4px;
+  color: var(--wbp-muted);
+  font:
+    10px/1.6 ui-monospace,
+    SFMono-Regular,
+    Consolas,
+    monospace;
+}
+
+#wbp-panel .wbp-swatch {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5);
+}
+
+/* Tools */
+
+#wbp-panel .wbp-tools {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+}
+
+#wbp-panel .wbp-tool {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  text-align: left;
+}
+
+#wbp-panel .wbp-tool > span:nth-child(2) {
+  flex: 1;
+}
+
+#wbp-panel .wbp-tool[aria-pressed='true'] {
+  border-color: var(--wbp-accent);
+  background: var(--wbp-accent-surface);
+}
+
+/* Lists */
+
+#wbp-panel .wbp-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+#wbp-panel .wbp-layer {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+}
+
+#wbp-panel .wbp-layer.wbp-active {
+  background: var(--wbp-accent-surface);
+}
+
+#wbp-panel .wbp-layer input[type='text'] {
+  flex: 1;
+  padding: 3px 6px;
+}
+
+#wbp-panel .wbp-row-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+#wbp-panel .wbp-layer.wbp-active .wbp-row-name {
+  font-weight: 600;
+}
+
+#wbp-panel .wbp-muted {
+  opacity: 0.55;
+}
+
+#wbp-panel .wbp-objects-list {
+  max-height: 180px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+#wbp-panel .wbp-object-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 6px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+}
+
+#wbp-panel .wbp-object-row[aria-pressed='true'] {
+  background: var(--wbp-accent-surface);
+}
+
+#wbp-panel .wbp-object-type {
+  flex: none;
+  font-weight: 600;
+}
+
+#wbp-panel .wbp-object-desc {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--wbp-muted);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* Inspector */
+
+#wbp-panel .wbp-swatches {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+#wbp-panel .wbp-swatch-button {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 2px solid transparent;
+  border-radius: 50%;
+}
+
+#wbp-panel .wbp-swatch-button[aria-pressed='true'] {
+  border-color: #ffffff;
+}
+
+#wbp-panel input[type='color'] {
+  width: 30px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--wbp-border);
+  border-radius: 6px;
+  background: none;
+  cursor: pointer;
+}
+
+#wbp-panel .wbp-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+#wbp-panel .wbp-confirm > span {
+  flex-basis: 100%;
+}
+
+/* Footer and messages */
+
+#wbp-panel .wbp-footer {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+#wbp-panel summary {
+  color: var(--wbp-muted);
+  cursor: pointer;
+}
+
+#wbp-panel .wbp-keys {
+  margin-top: 8px;
+  border-collapse: collapse;
+}
+
+#wbp-panel .wbp-keys td {
+  padding: 2px 12px 2px 0;
+}
+
+#wbp-panel .wbp-version {
+  color: var(--wbp-muted);
+  font-size: 11px;
+}
+
+#wbp-panel .wbp-toast {
+  display: none;
+  padding: 8px 14px;
+  border-top: 1px solid var(--wbp-border);
+  background: var(--wbp-surface);
+}
+
+#wbp-panel .wbp-toast.wbp-visible {
+  display: block;
+}
+
+#wbp-panel .wbp-toast[data-tone='error'] {
+  color: #ffb4b4;
 }

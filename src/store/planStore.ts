@@ -1,126 +1,289 @@
 /**
- * Plan CRUD, autosave to chrome.storage.local, and undo/redo for the active plan session.
- * History is cleared when the active plan changes.
+ * Plan document store: CRUD for plans, layers and objects, undo/redo, and debounced persistence.
+ *
+ * State is split in two:
+ * - the document (`plans`, `activePlanId`), which is undoable and synced across tabs;
+ * - UI preferences and hotkey overrides, which are persisted but never part of undo history.
+ *
+ * Every mutation clones the document, so snapshots handed out by getters are never modified in place.
  */
 
-import {
-  STORAGE_KEYS,
-  STORAGE_SCHEMA_VERSION,
-  HISTORY_LIMIT,
-  DEFAULT_LAYER_NAMES,
-  PLAN_EXPORT_VERSION,
-} from '@/config/constants';
-import type { Plan, PlanObject, Layer, PlanExportEnvelope } from '@/model/types';
-import type { PersistedRootV1 } from '@/storage/persisted';
-import { emptyPersistedV1 } from '@/storage/persisted';
-import { migratePersisted } from '@/storage/migrate';
-import {
-  isExtensionContextUnavailable,
-  storageLocalGetSafe,
-  storageLocalSetSafe,
-} from '@/util/extensionContext';
+import type { HotkeyOverrides, Layer, Plan, PlanObject, UiPrefs } from '@/model/types';
+import { sanitizePlan, DEFAULT_LAYER_NAME, LIMITS, STORED_LIMITS } from '@/model/sanitize';
 import { newId, nowIso } from '@/util/ids';
+import { log } from '@/util/log';
 
-type Listener = () => void;
+/** Version of the persisted document layout. */
+export const STORAGE_SCHEMA_VERSION = 1;
 
-function clone<T>(v: T): T {
-  return JSON.parse(JSON.stringify(v)) as T;
+export const STORAGE_KEYS = {
+  schemaVersion: 'wbp:schemaVersion',
+  plans: 'wbp:plans',
+  activePlanId: 'wbp:activePlanId',
+  uiPrefs: 'wbp:uiPrefs',
+  hotkeys: 'wbp:hotkeys',
+} as const;
+
+export const HISTORY_LIMIT = 200;
+
+export const DEFAULT_LAYER_NAMES = ['Primary Attacks', 'Support', 'Defense', 'Revolts', 'Logistics / Notes'];
+
+export const DEFAULT_UI_PREFS: UiPrefs = {
+  planningMode: false,
+  panelCollapsed: false,
+  minimalUi: false,
+  lastTool: 'select',
+};
+
+/** Minimal async key-value storage, implemented over `chrome.storage.local` in the extension. */
+export interface KeyValueStorage {
+  get(keys: string[]): Promise<Record<string, unknown>>;
+  set(items: Record<string, unknown>): Promise<boolean>;
+  /** Notifies about writes made elsewhere (other tabs). Returns an unsubscribe function. */
+  watch?(onChange: (changes: Record<string, unknown>) => void): () => void;
 }
 
-function sortLayers(layers: Layer[]): Layer[] {
-  return [...layers].sort((a, b) => a.order - b.order);
+/** What changed: the plan document, UI preferences, or the document via another tab. */
+export type StoreChange = 'document' | 'ui' | 'external';
+type Listener = (change: StoreChange) => void;
+
+interface DocumentState {
+  plans: Plan[];
+  activePlanId: string | null;
 }
 
-function defaultLayers(): Layer[] {
-  return DEFAULT_LAYER_NAMES.map((name, i) => ({
-    id: newId('layer'),
-    name,
-    visible: true,
-    locked: false,
-    order: i,
-  }));
+interface PersistedPlansBlob {
+  schemaVersion: number;
+  plans: Plan[];
+  /** Random id of the write, used to recognize our own writes in storage change events. */
+  rev: string;
 }
 
-function emptyPlan(name: string): Plan {
+const TOOL_IDS = new Set<string>([
+  'select',
+  'attack_arrow',
+  'support_arrow',
+  'defense_line',
+  'revolt_marker',
+  'generic_marker',
+  'note',
+]);
+
+function sanitizeUiPrefs(v: unknown): UiPrefs {
+  const o = (typeof v === 'object' && v !== null ? v : {}) as Record<string, unknown>;
+  const bool = (key: keyof UiPrefs): boolean =>
+    typeof o[key] === 'boolean' ? (o[key] as boolean) : (DEFAULT_UI_PREFS[key] as boolean);
+  return {
+    planningMode: bool('planningMode'),
+    panelCollapsed: bool('panelCollapsed'),
+    minimalUi: bool('minimalUi'),
+    lastTool:
+      typeof o.lastTool === 'string' && TOOL_IDS.has(o.lastTool)
+        ? (o.lastTool as UiPrefs['lastTool'])
+        : DEFAULT_UI_PREFS.lastTool,
+  };
+}
+
+function sanitizePlans(v: unknown): Plan[] {
+  const plans: Plan[] = [];
+  const seen = new Set<string>();
+  for (const raw of Array.isArray(v) ? v : []) {
+    const plan = sanitizePlan(raw, STORED_LIMITS);
+    if (plan && !seen.has(plan.meta.id)) {
+      seen.add(plan.meta.id);
+      plans.push(plan);
+    }
+  }
+  return plans;
+}
+
+export function createPlan(name: string, layerNames: readonly string[] = DEFAULT_LAYER_NAMES): Plan {
   const t = nowIso();
   return {
     meta: {
       id: newId('plan'),
-      name,
+      name: name.trim().slice(0, LIMITS.planName) || 'Untitled plan',
       createdAt: t,
       updatedAt: t,
     },
-    layers: defaultLayers(),
+    layers: (layerNames.length ? layerNames : [DEFAULT_LAYER_NAME]).map((layerName, order) => ({
+      id: newId('layer'),
+      name: layerName,
+      visible: true,
+      locked: false,
+      order,
+    })),
     objects: [],
   };
 }
 
+/** Copies a plan with fresh ids for the plan, its layers and its objects. */
+function withFreshIds(src: Plan, name: string): Plan {
+  const t = nowIso();
+  const layerIds = new Map(src.layers.map((l) => [l.id, newId('layer')]));
+  const firstLayer = layerIds.values().next().value!;
+  return {
+    meta: { id: newId('plan'), name: name.slice(0, LIMITS.planName), createdAt: t, updatedAt: t },
+    layers: src.layers.map((l) => ({ ...l, id: layerIds.get(l.id)! })),
+    objects: src.objects.map((o) => ({
+      ...structuredClone(o),
+      id: newId('obj'),
+      layerId: layerIds.get(o.layerId) ?? firstLayer,
+      createdAt: t,
+      updatedAt: t,
+    })),
+  };
+}
+
 export class PlanStore {
-  private root: PersistedRootV1 = emptyPersistedV1();
+  private doc: DocumentState = { plans: [], activePlanId: null };
+  private ui: UiPrefs = { ...DEFAULT_UI_PREFS };
+  private hotkeys: HotkeyOverrides = {};
+  private undoStack: DocumentState[] = [];
+  private redoStack: DocumentState[] = [];
   private listeners = new Set<Listener>();
+  private gestureDepth = 0;
+  private gestureRecorded = false;
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
-  private undoStack: PersistedRootV1[] = [];
-  private redoStack: PersistedRootV1[] = [];
-  private lastActivePlanId: string | null = null;
+  private pendingDoc = false;
+  private pendingUi = false;
+  private lastWrittenRev: string | null = null;
+  /** Set when storage holds a newer schema than this build understands; nothing is written back then. */
+  private readOnly = false;
+  private unwatch: (() => void) | null = null;
+
+  constructor(
+    private readonly storage: KeyValueStorage,
+    private readonly saveDelayMs = 150,
+  ) {}
 
   async hydrate(): Promise<void> {
-    if (isExtensionContextUnavailable()) {
-      this.root = emptyPersistedV1();
-      this.lastActivePlanId = this.root.activePlanId;
-      this.clearHistory();
-      this.emit();
-      return;
+    const raw = await this.storage.get(Object.values(STORAGE_KEYS));
+    const blob = raw[STORAGE_KEYS.plans] as Partial<PersistedPlansBlob> | undefined;
+    const storedVersion = raw[STORAGE_KEYS.schemaVersion] ?? blob?.schemaVersion;
+    if (typeof storedVersion === 'number' && storedVersion > STORAGE_SCHEMA_VERSION) {
+      this.readOnly = true;
+      log.warn('Saved plans use a newer format than this version supports. Changes will not be saved.');
     }
 
-    const raw = await storageLocalGetSafe([
-      STORAGE_KEYS.schemaVersion,
-      STORAGE_KEYS.plansBlob,
-      STORAGE_KEYS.activePlanId,
-      STORAGE_KEYS.uiPrefs,
-      STORAGE_KEYS.hotkeys,
-    ]);
-
-    const blob = raw[STORAGE_KEYS.plansBlob];
-    const blobObj = blob && typeof blob === 'object' ? (blob as Record<string, unknown>) : null;
-    const merged: unknown = {
-      schemaVersion:
-        (typeof raw[STORAGE_KEYS.schemaVersion] === 'number'
-          ? raw[STORAGE_KEYS.schemaVersion]
-          : blobObj && typeof blobObj.schemaVersion === 'number'
-            ? blobObj.schemaVersion
-            : STORAGE_SCHEMA_VERSION) ?? STORAGE_SCHEMA_VERSION,
-      plans: blobObj && Array.isArray(blobObj.plans) ? blobObj.plans : [],
-      activePlanId:
-        typeof raw[STORAGE_KEYS.activePlanId] === 'string' || raw[STORAGE_KEYS.activePlanId] === null
-          ? raw[STORAGE_KEYS.activePlanId]
-          : null,
-      uiPrefs: raw[STORAGE_KEYS.uiPrefs],
-      hotkeys: raw[STORAGE_KEYS.hotkeys],
-    };
-
-    this.root = migratePersisted(merged);
-    this.lastActivePlanId = this.root.activePlanId;
+    const plans = sanitizePlans(blob?.plans);
+    const storedActive = raw[STORAGE_KEYS.activePlanId];
+    const activePlanId =
+      typeof storedActive === 'string' && plans.some((p) => p.meta.id === storedActive)
+        ? storedActive
+        : (plans[0]?.meta.id ?? null);
+    this.doc = { plans, activePlanId };
+    this.ui = sanitizeUiPrefs(raw[STORAGE_KEYS.uiPrefs]);
+    const hk = raw[STORAGE_KEYS.hotkeys];
+    this.hotkeys = typeof hk === 'object' && hk !== null ? (hk as HotkeyOverrides) : {};
     this.clearHistory();
-    this.emit();
+
+    if (!plans.length) {
+      const plan = createPlan('My plan');
+      this.doc = { plans: [plan], activePlanId: plan.meta.id };
+      this.scheduleSave('document');
+    }
+
+    this.unwatch?.();
+    this.unwatch = this.storage.watch?.((changes) => this.onExternalChange(changes)) ?? null;
+    this.emit('document');
   }
 
-  getRoot(): PersistedRootV1 {
-    return this.root;
+  dispose(): void {
+    this.unwatch?.();
+    this.unwatch = null;
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      void this.flush();
+    }
+    this.listeners.clear();
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Reads
+  // ---------------------------------------------------------------------------------------------
+
+  get plans(): readonly Plan[] {
+    return this.doc.plans;
+  }
+
+  get activePlanId(): string | null {
+    return this.doc.activePlanId;
   }
 
   getActivePlan(): Plan | null {
-    const id = this.root.activePlanId;
-    if (!id) return null;
-    return this.root.plans.find((p) => p.meta.id === id) ?? null;
+    return this.doc.plans.find((p) => p.meta.id === this.doc.activePlanId) ?? null;
   }
 
-  subscribe(fn: Listener): () => void {
-    this.listeners.add(fn);
-    return () => this.listeners.delete(fn);
+  getPlan(planId: string): Plan | null {
+    return this.doc.plans.find((p) => p.meta.id === planId) ?? null;
   }
 
-  private emit(): void {
-    this.listeners.forEach((l) => l());
+  get uiPrefs(): Readonly<UiPrefs> {
+    return this.ui;
+  }
+
+  get hotkeyOverrides(): Readonly<HotkeyOverrides> {
+    return this.hotkeys;
+  }
+
+  canUndo(): boolean {
+    return this.undoStack.length > 0;
+  }
+
+  canRedo(): boolean {
+    return this.redoStack.length > 0;
+  }
+
+  subscribe(listener: Listener): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // UI preferences (not undoable)
+  // ---------------------------------------------------------------------------------------------
+
+  setUiPrefs(partial: Partial<UiPrefs>): void {
+    const next = { ...this.ui, ...partial };
+    if ((Object.keys(next) as (keyof UiPrefs)[]).every((k) => next[k] === this.ui[k])) return;
+    this.ui = next;
+    this.scheduleSave('ui');
+    this.emit('ui');
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // History
+  // ---------------------------------------------------------------------------------------------
+
+  /**
+   * Groups the mutations until the matching {@link endGesture} into a single undo step (e.g. a drag).
+   * Calls may nest.
+   */
+  beginGesture(): void {
+    if (this.gestureDepth++ === 0) this.gestureRecorded = false;
+  }
+
+  endGesture(): void {
+    this.gestureDepth = Math.max(0, this.gestureDepth - 1);
+  }
+
+  undo(): boolean {
+    const prev = this.undoStack.pop();
+    if (!prev) return false;
+    this.redoStack.push(this.doc);
+    this.doc = prev;
+    this.afterDocumentChange();
+    return true;
+  }
+
+  redo(): boolean {
+    const next = this.redoStack.pop();
+    if (!next) return false;
+    this.undoStack.push(this.doc);
+    this.doc = next;
+    this.afterDocumentChange();
+    return true;
   }
 
   private clearHistory(): void {
@@ -128,312 +291,270 @@ export class PlanStore {
     this.redoStack = [];
   }
 
-  private touchHistoryIfPlanSwitched(): void {
-    if (this.root.activePlanId !== this.lastActivePlanId) {
-      this.lastActivePlanId = this.root.activePlanId;
-      this.clearHistory();
+  /**
+   * Applies `mutator` to a copy of the document. Returning `false` from the mutator discards the copy, so no-op
+   * edits leave history untouched.
+   */
+  private mutate(mutator: (doc: DocumentState) => boolean | void): boolean {
+    const draft = structuredClone(this.doc);
+    if (mutator(draft) === false) return false;
+    const recordStep = this.gestureDepth === 0 || !this.gestureRecorded;
+    if (recordStep) {
+      this.undoStack.push(this.doc);
+      if (this.undoStack.length > HISTORY_LIMIT) this.undoStack.shift();
+      this.redoStack = [];
+      if (this.gestureDepth > 0) this.gestureRecorded = true;
     }
+    this.doc = draft;
+    this.afterDocumentChange();
+    return true;
   }
 
-  private pushHistory(): void {
-    this.touchHistoryIfPlanSwitched();
-    const snap = clone(this.root);
-    this.undoStack.push(snap);
-    if (this.undoStack.length > HISTORY_LIMIT) this.undoStack.shift();
-    this.redoStack = [];
-  }
-
-  private commit(mutator: (draft: PersistedRootV1) => void): void {
-    this.pushHistory();
-    const draft = clone(this.root);
-    mutator(draft);
-    this.root = draft;
-    this.scheduleSave();
-    this.emit();
-  }
-
-  private scheduleSave(): void {
-    if (this.saveTimer) clearTimeout(this.saveTimer);
-    this.saveTimer = setTimeout(() => {
-      this.saveTimer = null;
-      void this.flushSave();
-    }, 120);
-  }
-
-  private async flushSave(): Promise<void> {
-    if (isExtensionContextUnavailable()) return;
-    const r = this.root;
-    await storageLocalSetSafe({
-      [STORAGE_KEYS.schemaVersion]: r.schemaVersion,
-      [STORAGE_KEYS.plansBlob]: {
-        schemaVersion: r.schemaVersion,
-        plans: r.plans,
-      },
-      [STORAGE_KEYS.activePlanId]: r.activePlanId,
-      [STORAGE_KEYS.uiPrefs]: r.uiPrefs,
-      [STORAGE_KEYS.hotkeys]: r.hotkeys,
+  /** Runs `fn` on a plan inside a mutation and stamps its `updatedAt`. */
+  private mutatePlan(planId: string, fn: (plan: Plan) => boolean | void): boolean {
+    return this.mutate((doc) => {
+      const plan = doc.plans.find((p) => p.meta.id === planId);
+      if (!plan || fn(plan) === false) return false;
+      plan.meta.updatedAt = nowIso();
+      return true;
     });
   }
 
-  undo(): void {
-    if (!this.undoStack.length) return;
-    const prev = this.undoStack.pop()!;
-    this.redoStack.push(clone(this.root));
-    this.root = prev;
-    this.lastActivePlanId = this.root.activePlanId;
-    void this.flushSave();
-    this.emit();
+  private afterDocumentChange(): void {
+    this.scheduleSave('document');
+    this.emit('document');
   }
 
-  redo(): void {
-    if (!this.redoStack.length) return;
-    const next = this.redoStack.pop()!;
-    this.undoStack.push(clone(this.root));
-    this.root = next;
-    this.lastActivePlanId = this.root.activePlanId;
-    void this.flushSave();
-    this.emit();
-  }
+  // ---------------------------------------------------------------------------------------------
+  // Plans
+  // ---------------------------------------------------------------------------------------------
 
-  setUiPrefs(partial: Partial<PersistedRootV1['uiPrefs']>): void {
-    this.commit((d) => {
-      d.uiPrefs = { ...d.uiPrefs, ...partial };
+  createPlan(name: string): Plan {
+    const plan = createPlan(name);
+    this.mutate((doc) => {
+      doc.plans.push(plan);
+      doc.activePlanId = plan.meta.id;
     });
-  }
-
-  setHotkeys(partial: PersistedRootV1['hotkeys']): void {
-    this.commit((d) => {
-      d.hotkeys = { ...d.hotkeys, ...partial };
-    });
-  }
-
-  createPlan(name?: string): Plan {
-    const plan = emptyPlan(name?.trim() || 'Untitled plan');
-    this.commit((d) => {
-      d.plans.push(plan);
-      d.activePlanId = plan.meta.id;
-    });
-    this.lastActivePlanId = plan.meta.id;
     return plan;
   }
 
   renamePlan(planId: string, name: string): void {
-    this.commit((d) => {
-      const p = d.plans.find((x) => x.meta.id === planId);
-      if (!p) return;
-      p.meta.name = name;
-      p.meta.updatedAt = nowIso();
+    const trimmed = name.trim().slice(0, LIMITS.planName);
+    if (!trimmed) return;
+    this.mutatePlan(planId, (plan) => {
+      if (plan.meta.name === trimmed) return false;
+      plan.meta.name = trimmed;
+      return true;
     });
   }
 
   duplicatePlan(planId: string): Plan | null {
-    const src = this.root.plans.find((p) => p.meta.id === planId);
+    const src = this.getPlan(planId);
     if (!src) return null;
-    const copy = clone(src);
-    const t = nowIso();
-    copy.meta = {
-      ...copy.meta,
-      id: newId('plan'),
-      name: `${copy.meta.name} (copy)`,
-      createdAt: t,
-      updatedAt: t,
-    };
-    copy.layers = copy.layers.map((l) => ({ ...l, id: newId('layer') }));
-    const layerMap = new Map<string, string>();
-    src.layers.forEach((old, i) => {
-      layerMap.set(old.id, copy.layers[i]!.id);
+    const copy = withFreshIds(src, `${src.meta.name} (copy)`);
+    this.mutate((doc) => {
+      doc.plans.push(copy);
+      doc.activePlanId = copy.meta.id;
     });
-    copy.objects = copy.objects.map((o) => {
-      const no = clone(o);
-      no.id = newId('obj');
-      no.layerId = layerMap.get(o.layerId) ?? copy.layers[0]!.id;
-      no.createdAt = t;
-      no.updatedAt = t;
-      return no;
-    });
-    this.commit((d) => {
-      d.plans.push(copy);
-      d.activePlanId = copy.meta.id;
-    });
-    this.lastActivePlanId = copy.meta.id;
     return copy;
   }
 
   deletePlan(planId: string): void {
-    this.commit((d) => {
-      d.plans = d.plans.filter((p) => p.meta.id !== planId);
-      if (d.activePlanId === planId) {
-        d.activePlanId = d.plans[0]?.meta.id ?? null;
-        this.lastActivePlanId = d.activePlanId;
+    this.mutate((doc) => {
+      const index = doc.plans.findIndex((p) => p.meta.id === planId);
+      if (index < 0) return false;
+      doc.plans.splice(index, 1);
+      if (doc.activePlanId === planId) {
+        doc.activePlanId = doc.plans[Math.min(index, doc.plans.length - 1)]?.meta.id ?? null;
       }
+      return true;
     });
   }
 
-  setActivePlan(planId: string | null): void {
-    this.commit((d) => {
-      d.activePlanId = planId;
-    });
-    this.lastActivePlanId = planId;
+  /** Switching plans starts a fresh undo history. */
+  setActivePlan(planId: string): void {
+    if (planId === this.doc.activePlanId || !this.getPlan(planId)) return;
+    this.doc = { ...this.doc, activePlanId: planId };
     this.clearHistory();
+    this.afterDocumentChange();
   }
 
-  /** Reserved: no-op until an archive list and UI are defined. */
-  archivePlan(_planId: string): void {
-    void _planId;
+  /** Adds an imported plan (with fresh ids) and makes it active. */
+  importPlan(plan: Plan): Plan {
+    const copy = withFreshIds(plan, plan.meta.name);
+    this.mutate((doc) => {
+      doc.plans.push(copy);
+      doc.activePlanId = copy.meta.id;
+    });
+    return copy;
   }
 
-  createLayer(planId: string, name?: string): Layer | null {
-    const plan = this.root.plans.find((p) => p.meta.id === planId);
-    if (!plan) return null;
-    const order = plan.layers.length ? Math.max(...plan.layers.map((l) => l.order)) + 1 : 0;
+  // ---------------------------------------------------------------------------------------------
+  // Layers
+  // ---------------------------------------------------------------------------------------------
+
+  createLayer(planId: string, name = 'New layer'): Layer | null {
+    const plan = this.getPlan(planId);
+    if (!plan || plan.layers.length >= LIMITS.layers) return null;
     const layer: Layer = {
       id: newId('layer'),
-      name: name?.trim() || 'New layer',
+      name: name.trim().slice(0, LIMITS.layerName) || 'New layer',
       visible: true,
       locked: false,
-      order,
+      order: plan.layers.reduce((max, l) => Math.max(max, l.order + 1), 0),
     };
-    this.commit((d) => {
-      const p = d.plans.find((x) => x.meta.id === planId);
-      if (!p) return;
+    this.mutatePlan(planId, (p) => {
       p.layers.push(layer);
-      p.meta.updatedAt = nowIso();
     });
     return layer;
   }
 
   renameLayer(planId: string, layerId: string, name: string): void {
-    this.commit((d) => {
-      const p = d.plans.find((x) => x.meta.id === planId);
-      if (!p) return;
-      const L = p.layers.find((l) => l.id === layerId);
-      if (!L) return;
-      L.name = name;
-      p.meta.updatedAt = nowIso();
+    const trimmed = name.trim().slice(0, LIMITS.layerName);
+    if (!trimmed) return;
+    this.mutatePlan(planId, (plan) => {
+      const layer = plan.layers.find((l) => l.id === layerId);
+      if (!layer || layer.name === trimmed) return false;
+      layer.name = trimmed;
+      return true;
     });
   }
 
-  reorderLayers(planId: string, orderedIds: string[]): void {
-    this.commit((d) => {
-      const p = d.plans.find((x) => x.meta.id === planId);
-      if (!p) return;
-      const map = new Map(p.layers.map((l) => [l.id, l] as const));
-      orderedIds.forEach((id, i) => {
-        const L = map.get(id);
-        if (L) L.order = i;
-      });
-      p.layers = sortLayers(p.layers);
-      p.meta.updatedAt = nowIso();
+  /** Moves a layer one step up (-1, drawn earlier) or down (+1) in the order. */
+  moveLayer(planId: string, layerId: string, delta: -1 | 1): void {
+    this.mutatePlan(planId, (plan) => {
+      const sorted = [...plan.layers].sort((a, b) => a.order - b.order);
+      const i = sorted.findIndex((l) => l.id === layerId);
+      const j = i + delta;
+      if (i < 0 || j < 0 || j >= sorted.length) return false;
+      [sorted[i], sorted[j]] = [sorted[j]!, sorted[i]!];
+      sorted.forEach((l, order) => (l.order = order));
+      plan.layers = sorted;
+      return true;
     });
   }
 
-  setLayerFlags(
-    planId: string,
-    layerId: string,
-    flags: Partial<Pick<Layer, 'visible' | 'locked'>>,
-  ): void {
-    this.commit((d) => {
-      const p = d.plans.find((x) => x.meta.id === planId);
-      if (!p) return;
-      const L = p.layers.find((l) => l.id === layerId);
-      if (!L) return;
-      Object.assign(L, flags);
-      p.meta.updatedAt = nowIso();
+  setLayerFlags(planId: string, layerId: string, flags: Partial<Pick<Layer, 'visible' | 'locked'>>): void {
+    this.mutatePlan(planId, (plan) => {
+      const layer = plan.layers.find((l) => l.id === layerId);
+      if (!layer) return false;
+      Object.assign(layer, flags);
+      return true;
     });
   }
 
+  /** Deletes a layer and moves its objects to the next remaining layer. The last layer cannot be deleted. */
   deleteLayer(planId: string, layerId: string): void {
-    this.commit((d) => {
-      const p = d.plans.find((x) => x.meta.id === planId);
-      if (!p) return;
-      if (p.layers.length <= 1) return;
-      const fallback = p.layers.find((l) => l.id !== layerId)?.id;
-      if (!fallback) return;
-      p.objects = p.objects.map((o) =>
-        o.layerId === layerId ? { ...o, layerId: fallback } : o,
-      );
-      p.layers = p.layers.filter((l) => l.id !== layerId);
-      p.meta.updatedAt = nowIso();
+    this.mutatePlan(planId, (plan) => {
+      if (plan.layers.length <= 1 || !plan.layers.some((l) => l.id === layerId)) return false;
+      plan.layers = plan.layers.filter((l) => l.id !== layerId).sort((a, b) => a.order - b.order);
+      plan.layers.forEach((l, order) => (l.order = order));
+      const fallback = plan.layers[0]!.id;
+      for (const o of plan.objects) if (o.layerId === layerId) o.layerId = fallback;
+      return true;
     });
   }
 
-  addObject(planId: string, obj: PlanObject): void {
-    this.commit((d) => {
-      const p = d.plans.find((x) => x.meta.id === planId);
-      if (!p) return;
-      p.objects.push(obj);
-      p.meta.updatedAt = nowIso();
+  // ---------------------------------------------------------------------------------------------
+  // Objects
+  // ---------------------------------------------------------------------------------------------
+
+  addObject(planId: string, obj: PlanObject): boolean {
+    return this.mutatePlan(planId, (plan) => {
+      if (plan.objects.length >= LIMITS.objects) return false;
+      plan.objects.push(structuredClone(obj));
+      return true;
     });
   }
 
-  updateObject(planId: string, objectId: string, patch: Partial<PlanObject>): void {
-    this.commit((d) => {
-      const p = d.plans.find((x) => x.meta.id === planId);
-      if (!p) return;
-      const idx = p.objects.findIndex((o) => o.id === objectId);
-      if (idx < 0) return;
-      const cur = p.objects[idx]!;
-      p.objects[idx] = { ...cur, ...patch, updatedAt: nowIso() } as PlanObject;
-      p.meta.updatedAt = nowIso();
+  /**
+   * Shallow-merges `patch` into an object. Fields set to `undefined` are removed. Returns false when nothing
+   * changed.
+   */
+  updateObject(planId: string, objectId: string, patch: Partial<PlanObject>): boolean {
+    return this.mutatePlan(planId, (plan) => {
+      const index = plan.objects.findIndex((o) => o.id === objectId);
+      if (index < 0) return false;
+      const current = plan.objects[index]!;
+      const next = { ...current, ...structuredClone(patch) } as Record<string, unknown>;
+      for (const key of Object.keys(next)) if (next[key] === undefined) delete next[key];
+      if (JSON.stringify(next) === JSON.stringify(current)) return false;
+      next.updatedAt = nowIso();
+      plan.objects[index] = next as unknown as PlanObject;
+      return true;
     });
   }
 
   deleteObject(planId: string, objectId: string): void {
-    this.commit((d) => {
-      const p = d.plans.find((x) => x.meta.id === planId);
-      if (!p) return;
-      p.objects = p.objects.filter((o) => o.id !== objectId);
-      p.meta.updatedAt = nowIso();
+    this.mutatePlan(planId, (plan) => {
+      const before = plan.objects.length;
+      plan.objects = plan.objects.filter((o) => o.id !== objectId);
+      return plan.objects.length !== before;
     });
   }
 
   duplicateObject(planId: string, objectId: string): PlanObject | null {
-    const p = this.root.plans.find((x) => x.meta.id === planId);
-    if (!p) return null;
-    const src = p.objects.find((o) => o.id === objectId);
+    const src = this.getPlan(planId)?.objects.find((o) => o.id === objectId);
     if (!src) return null;
     const t = nowIso();
-    const copy = clone(src);
-    copy.id = newId('obj');
-    copy.createdAt = t;
-    copy.updatedAt = t;
-    if ('label' in copy && copy.label) copy.label = `${copy.label} (copy)`;
-    this.addObject(planId, copy);
-    return copy;
+    const copy: PlanObject = { ...structuredClone(src), id: newId('obj'), createdAt: t, updatedAt: t };
+    if (copy.label) copy.label = `${copy.label} (copy)`.slice(0, LIMITS.label);
+    return this.addObject(planId, copy) ? copy : null;
   }
 
-  exportPlan(planId: string): PlanExportEnvelope | null {
-    const p = this.root.plans.find((x) => x.meta.id === planId);
-    if (!p) return null;
-    return { schemaVersion: PLAN_EXPORT_VERSION, plan: clone(p) };
+  // ---------------------------------------------------------------------------------------------
+  // Persistence
+  // ---------------------------------------------------------------------------------------------
+
+  private emit(change: StoreChange): void {
+    for (const listener of this.listeners) listener(change);
   }
 
-  importPlan(envelope: PlanExportEnvelope): Plan | null {
-    if (!envelope?.plan?.meta?.id) return null;
-    const t = nowIso();
-    const plan = clone(envelope.plan);
-    plan.meta.id = newId('plan');
-    plan.meta.createdAt = t;
-    plan.meta.updatedAt = t;
-    plan.layers = plan.layers.map((l) => ({ ...l, id: newId('layer') }));
-    const layerMap = new Map<string, string>();
-    envelope.plan.layers.forEach((old, i) => {
-      layerMap.set(old.id, plan.layers[i]!.id);
-    });
-    plan.objects = plan.objects.map((o) => {
-      const no = clone(o);
-      no.id = newId('obj');
-      no.layerId = layerMap.get(o.layerId) ?? plan.layers[0]!.id;
-      no.createdAt = t;
-      no.updatedAt = t;
-      return no;
-    });
-    this.commit((d) => {
-      d.plans.push(plan);
-      d.activePlanId = plan.meta.id;
-    });
-    this.lastActivePlanId = plan.meta.id;
+  private scheduleSave(part: 'document' | 'ui'): void {
+    if (part === 'document') this.pendingDoc = true;
+    else this.pendingUi = true;
+    if (this.saveTimer) clearTimeout(this.saveTimer);
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      void this.flush();
+    }, this.saveDelayMs);
+  }
+
+  /** Writes pending changes immediately. */
+  async flush(): Promise<void> {
+    if (this.readOnly) return;
+    const items: Record<string, unknown> = {};
+    if (this.pendingDoc) {
+      this.lastWrittenRev = newId('rev');
+      const blob: PersistedPlansBlob = {
+        schemaVersion: STORAGE_SCHEMA_VERSION,
+        plans: this.doc.plans,
+        rev: this.lastWrittenRev,
+      };
+      items[STORAGE_KEYS.schemaVersion] = STORAGE_SCHEMA_VERSION;
+      items[STORAGE_KEYS.plans] = blob;
+      items[STORAGE_KEYS.activePlanId] = this.doc.activePlanId;
+    }
+    if (this.pendingUi) items[STORAGE_KEYS.uiPrefs] = this.ui;
+    this.pendingDoc = false;
+    this.pendingUi = false;
+    if (Object.keys(items).length) await this.storage.set(items);
+  }
+
+  /**
+   * Another tab saved plans: adopt them unless this tab has unsaved edits (which will then win on save).
+   * The active plan is kept when it still exists.
+   */
+  private onExternalChange(changes: Record<string, unknown>): void {
+    if (!(STORAGE_KEYS.plans in changes) || this.pendingDoc || this.readOnly) return;
+    const blob = changes[STORAGE_KEYS.plans] as Partial<PersistedPlansBlob> | undefined;
+    if (!blob || blob.rev === this.lastWrittenRev) return;
+    const plans = sanitizePlans(blob.plans);
+    const activePlanId = plans.some((p) => p.meta.id === this.doc.activePlanId)
+      ? this.doc.activePlanId
+      : (plans[0]?.meta.id ?? null);
+    this.doc = { plans, activePlanId };
     this.clearHistory();
-    return plan;
+    this.emit('external');
   }
 }

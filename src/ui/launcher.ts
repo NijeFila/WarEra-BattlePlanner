@@ -1,42 +1,29 @@
 /**
- * Minimal floating launcher: toggles planning mode without blocking the game when inactive.
+ * Small floating button that opens and closes the planner.
  */
 
-import type { PlanStore } from '@/store/planStore';
+import { h } from './dom';
 
-export function mountLauncher(host: HTMLElement, store: PlanStore): HTMLButtonElement {
-  const btn = document.createElement('button');
-  btn.id = 'wbp-launcher';
-  btn.type = 'button';
-  btn.textContent = 'WBP';
-  btn.title = 'WarEra Battle Planner — toggle planning (top-left)';
+export class Launcher {
+  readonly element: HTMLButtonElement;
 
-  const sync = (): void => {
-    const root = store.getRoot();
-    const on = root.uiPrefs.planningMode;
-    btn.classList.toggle('wbp-active', on);
-    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
-    btn.style.display = root.uiPrefs.minimalUi ? 'none' : 'block';
-  };
+  constructor(onToggle: () => void, shortcut: string) {
+    this.element = h('button', {
+      text: 'Planner',
+      title: `WarEra Battle Planner (${shortcut})`,
+      attrs: { id: 'wbp-launcher', type: 'button', 'aria-pressed': 'false' },
+      on: {
+        click: (ev) => {
+          ev.stopPropagation();
+          onToggle();
+        },
+      },
+    });
+  }
 
-  btn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    e.preventDefault();
-    const cur = store.getRoot().uiPrefs.planningMode;
-    store.setUiPrefs({ planningMode: !cur });
-    sync();
-  });
-
-  const unsub = store.subscribe(sync);
-  host.addEventListener(
-    'wbp-dispose',
-    () => {
-      unsub();
-    },
-    { once: true },
-  );
-
-  sync();
-  host.appendChild(btn);
-  return btn;
+  update(planning: boolean, hidden: boolean): void {
+    this.element.setAttribute('aria-pressed', String(planning));
+    this.element.classList.toggle('wbp-active', planning);
+    this.element.hidden = hidden;
+  }
 }

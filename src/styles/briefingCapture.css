@@ -1,24 +1,13 @@
-/**
- * HQ briefing screenshot: toggled via `html.wbp-briefing-capture` (see `setBriefingMode` / `runBriefingCapture`).
- *
- * Never hides: `#map`, `.maplibregl-canvas-container`, `.maplibregl-canvas`, `#wbp-map-svg`, `#wbp-objects`.
- * Bottom / side / drawer chrome is hidden via parents marked `data-wbp-hide-during-capture="1"` at runtime
- * (`collectWareraUiContainersForCapture` in `briefingCaptureDom.ts`). Do not hide individual `*-nav-button` here.
+/*
+ * Briefing screenshots: while `html.wbp-briefing-capture` is set, hide the planner's own controls and the game
+ * interface (containers marked at runtime by briefingCaptureDom.ts). The map and the plan overlay stay visible.
  */
 
-html.wbp-briefing-capture [data-sonner-toaster],
-html.wbp-briefing-capture .maplibregl-control-container,
-html.wbp-briefing-capture .maplibregl-marker,
-html.wbp-briefing-capture [data-wbp-hide-during-capture='1'],
 html.wbp-briefing-capture #wbp-panel,
 html.wbp-briefing-capture #wbp-launcher,
-html.wbp-briefing-capture [data-wbp-handle],
-html.wbp-briefing-capture #wbp-pick-debug,
-html.wbp-briefing-capture #wbp-topo-debug-outline,
-html.wbp-briefing-capture #wbp-pending-preview,
-html.wbp-briefing-capture #wbp-debug-map-center,
-html.wbp-briefing-capture #wbp-debug-probe,
-html.wbp-briefing-capture #goog-gt-tt,
-html.wbp-briefing-capture .VIpgJd-yAWNEb-L7lbkb {
+html.wbp-briefing-capture [data-wbp-hide-during-capture='1'],
+html.wbp-briefing-capture [data-sonner-toaster],
+html.wbp-briefing-capture .maplibregl-control-container .maplibregl-ctrl,
+html.wbp-briefing-capture #goog-gt-tt {
   display: none !important;
 }
